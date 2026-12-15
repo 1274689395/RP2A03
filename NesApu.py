@@ -13,7 +13,7 @@ RP2A03（FC/NES 的 CPU+APU）音频部分简易仿真器 —— 纯标准库，
 再用 2A03 的经典非线性混音公式合成，最后高通滤掉直流分量。
 刻意不做逐时钟（cycle-accurate）仿真，按采样点推进相位，代码短、听感对。
 
-运行：python nes_apu.py   ->  生成 demo.wav
+运行：python NesApu.py   ->  生成 Demo.wav
 """
 
 import math
@@ -274,5 +274,5 @@ def demo_song():
 
 if __name__ == "__main__":
     audio = render_song(demo_song(), bpm=120)
-    write_wav("demo.wav", audio)
-    print(f"demo.wav 已生成：{len(audio) / SAMPLE_RATE:.1f} 秒，{SAMPLE_RATE}Hz 单声道")
+    write_wav("Demo.wav", audio)
+    print(f"Demo.wav 已生成：{len(audio) / SAMPLE_RATE:.1f} 秒，{SAMPLE_RATE}Hz 单声道")

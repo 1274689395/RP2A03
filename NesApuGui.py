@@ -11,7 +11,7 @@ RP2A03 波形查看器 —— 五通道波形 + 播放进度条 + 实时音高�
 播放交给系统自带播放器（Windows winsound、macOS afplay、Linux aplay/paplay/ffplay），
 所以不需要任何第三方音频库；暂停/跳转靠“从指定位置重新切片写 wav”实现。
 
-运行：python3 nes_apu_gui.py
+运行：python3 NesApuGui.py
 """
 
 import math
@@ -24,7 +24,7 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 
-import nes_apu
+import NesApu
 
 BG, BG2, GRID, TEXT, DIM = "#1b1b1b", "#232323", "#2f2f2f", "#c8c8c8", "#7a7a7a"
 LANES = (
@@ -50,7 +50,7 @@ def pick_font(root, size, mono=True, bold=False):
 
 
 # ---------- 音高估计：统计过零次数（方波/三角波每个周期正好两次） ----------
-def detect_pitch(buf, start, size=3072, sr=nes_apu.SAMPLE_RATE):
+def detect_pitch(buf, start, size=3072, sr=NesApu.SAMPLE_RATE):
     seg = buf[start:start + size]
     if len(seg) < 256:
         return None
@@ -116,7 +116,7 @@ class Player:
 
 
 class ApuViewer:
-    def __init__(self, root, chans, sr=nes_apu.SAMPLE_RATE):
+    def __init__(self, root, chans, sr=NesApu.SAMPLE_RATE):
         self.root = root
         self.chans = chans
         self.sr = sr
@@ -364,7 +364,7 @@ class ApuViewer:
         """从 offset 处切一段写临时 wav 再交给系统播放器——省掉所有定位逻辑"""
         self.stop_audio()
         path = os.path.join(tempfile.gettempdir(), "rp2a03_view.wav")
-        nes_apu.write_wav(path, self.chans["mix"][int(offset * self.sr):], self.sr)
+        NesApu.write_wav(path, self.chans["mix"][int(offset * self.sr):], self.sr)
         self.player = Player(path)
         self.player.start()
 
@@ -408,13 +408,13 @@ def main():
             bpm = float(arg.split("=")[1] if "=" in arg else sys.argv[i + 2])
 
     print("正在渲染音频…")
-    chans = nes_apu.render_channels(nes_apu.demo_song(), bpm=bpm)
+    chans = NesApu.render_channels(NesApu.demo_song(), bpm=bpm)
 
     try:
         root = tk.Tk()
     except tk.TclError as exc:
         print(f"无法打开窗口（当前环境没有图形界面）：{exc}")
-        print("提示：可以先运行 python3 nes_apu.py 导出 wav，在有桌面的机器上再打开本程序。")
+        print("提示：可以先运行 python3 NesApu.py 导出 wav，在有桌面的机器上再打开本程序。")
         return
     ApuViewer(root, chans)
     root.mainloop()
