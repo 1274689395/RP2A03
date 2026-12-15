@@ -177,8 +177,9 @@ def normalize(buf, peak=0.9):
 
 
 # ---------- 编曲：把 [ (音高, 拍数), ... ] 渲染成波形 ----------
-def render_song(song, bpm=120.0, tail=0.6,
-                pulse1_vol=15, pulse2_vol=7, triangle_vol=15, noise_vol=9):
+def render_channels(song, bpm=120.0, tail=0.6,
+                    pulse1_vol=15, pulse2_vol=7, triangle_vol=15, noise_vol=9):
+    """渲染整首曲子，返回各通道单独的波形（芯片 DAC 值）和混合结果（-1..1）"""
     beat = 60.0 / bpm
     total_beats = max(sum(b for _, b in t) for t in song.values() if t)
     total = int((total_beats * beat + tail) * SAMPLE_RATE)
@@ -210,7 +211,13 @@ def render_song(song, bpm=120.0, tail=0.6,
     walk(song.get("dmc", ()),
          lambda s, n, k: ch_dmc.render(dmc_buf, s, n))
 
-    return normalize(highpass(nes_mix(p1, p2, tri, noi, dmc_buf, total)))
+    return {"pulse1": p1, "pulse2": p2, "triangle": tri, "noise": noi,
+            "dmc": dmc_buf, "mix": normalize(highpass(nes_mix(p1, p2, tri, noi, dmc_buf, total)))}
+
+
+def render_song(song, **kwargs):
+    """只要最终混音波形"""
+    return render_channels(song, **kwargs)["mix"]
 
 
 def make_kick(rate, ms=110):
@@ -225,12 +232,12 @@ def make_kick(rate, ms=110):
     return out
 
 
-def write_wav(path, samples):
+def write_wav(path, samples, sr=SAMPLE_RATE):
     data = array('h', (max(-32767, min(32767, int(s * 32767))) for s in samples))
     with wave.open(path, 'w') as w:
         w.setnchannels(1)
         w.setsampwidth(2)
-        w.setframerate(SAMPLE_RATE)
+        w.setframerate(sr)
         w.writeframes(data.tobytes())
 
 
