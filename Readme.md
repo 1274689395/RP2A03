@@ -22,7 +22,10 @@ NesApu/                 仿真器包
 ├── Channels.py         四个通道类：Pulse / Triangle / Noise / DMC，以及 DMC 编解码
 ├── Mixer.py            非线性混音、高通滤波、归一化、写 wav
 ├── Song.py             乐谱渲染成波形，示例曲《小星星》
+├── Score.py            乐谱文件的读写（JSON，支持音名）
 └── Gui.py              Tkinter 波形界面、音高检测、系统播放器封装
+Scores/                 乐谱文件，一首曲子一个 .json
+Tools/MidiToScore.py    MIDI 转乐谱（需要 pip install mido）
 Demo.wav                示例曲的输出（可用命令重新生成）
 Readme.md               本文件
 ```
@@ -38,7 +41,13 @@ python -m NesApu
 # 打开波形界面
 python -m NesApu gui
 
-# 指定速度（BPM）
+# 渲染乐谱文件（wav 保存在乐谱旁边）
+python -m NesApu Scores/Chiptune.json
+
+# 在界面里打开乐谱文件
+python -m NesApu gui Scores/Chiptune.json
+
+# 指定速度（BPM），会覆盖乐谱里写的速度
 python -m NesApu gui 140
 ```
 
@@ -80,6 +89,57 @@ write_wav("OnlyBass.wav", [x / 15 for x in channels["triangle"]])
 ```
 
 MIDI 音高速查：C4=60、D4=62、E4=64、F4=65、G4=67、A4=69、B4=71、C5=72；每加减 12 就是升降一个八度。
+
+## 乐谱文件
+
+一首曲子存成一个 `.json`，放在 `Scores/` 里，可以直接手工编辑。`Scores/Demo.json` 是内置示例曲的完整版本，`Scores/Chiptune.json` 是一段原创的 8 小节循环，全部用音名书写，适合当模板抄。
+
+```json
+{
+ "name": "我的曲子",
+ "bpm": 140,
+ "tracks": {
+  "pulse1": [
+   ["A4", 0.5], ["C5", 0.5], ["E5", 1], [null, 1]
+  ],
+  "triangle": [
+   ["A2", 0.5], ["A3", 0.5]
+  ],
+  "noise": [[0, 0.5], [7, 0.5]],
+  "dmc": [[0, 0.5], [null, 0.5]]
+ }
+}
+```
+
+- 旋律通道（`pulse1` / `pulse2` / `triangle`）的音高可以写音名 `"C4"`、`"A#3"`，也可以写 MIDI 数字；只用升号 `#`，不写降号
+- `noise` 写 0~15 的档位，`dmc` 写任意非 null 的数字表示敲一下
+- `null` 是休止符，拍数 1 是一拍、0.5 是八分音符
+- 缺哪条轨道就不发声，不用五条都写满
+
+代码里读写：
+
+```python
+from NesApu import load_score, save_score
+
+name, bpm, song = load_score("Scores/Chiptune.json")
+save_score(song, "Scores/Copy.json", name=name, bpm=bpm)
+```
+
+## 把经典 BGM 转进来
+
+游戏原声大多有粉丝扒好的 MIDI（例如 VGMusic 网站按游戏收录了大量红白机 MIDI），转成乐谱只要一条命令：
+
+```bash
+pip install mido
+python Tools/MidiToScore.py 某首曲子.mid Scores/MySong.json
+python -m NesApu gui Scores/MySong.json
+```
+
+转换器会自动分配通道（音高最高的轨 → pulse1，次高 → pulse2，最低 → triangle，鼓轨拆成噪声 + DMC），并把和弦简化成单音。**转出来通常还要手工修一修**，尤其是鼓点和声部取舍——原曲的编排比芯片的五个通道复杂得多。
+
+另外也可以找 NSF 文件（游戏音乐的实际代码转储），用 NSFPlay 之类的播放器直接听原声，再对照着手工扒谱。
+
+注意：这些曲子的版权属于原作方，扒谱文件仅供个人学习，不要二次发布。
 
 ## 实现思路
 
