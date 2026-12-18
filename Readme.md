@@ -26,6 +26,7 @@ NesApu/                 仿真器包
 └── Gui.py              Tkinter 波形界面、音高检测、系统播放器封装
 Scores/                 乐谱文件，一首曲子一个 .json
 Tools/MidiToScore.py    MIDI 转乐谱（需要 pip install mido）
+Tools/AudioToScore.py   音频转乐谱（需要 pip install numpy + ffmpeg）
 Demo.wav                示例曲的输出（可用命令重新生成）
 Readme.md               本文件
 ```
@@ -140,6 +141,26 @@ python -m NesApu gui Scores/MySong.json
 另外也可以找 NSF 文件（游戏音乐的实际代码转储），用 NSFPlay 之类的播放器直接听原声，再对照着手工扒谱。
 
 注意：这些曲子的版权属于原作方，扒谱文件仅供个人学习，不要二次发布。
+
+## 把音频直接转成 8bit
+
+没有现成 MIDI 时，可以拿原始音频硬扒：
+
+```bash
+pip install numpy
+python Tools/AudioToScore.py 生命流.mp3 Scores/ShengMingLiu.json
+python -m NesApu gui Scores/ShengMingLiu.json
+```
+
+[Tools/AudioToScore.py](Tools/AudioToScore.py) 的处理流程：
+
+1. 用 ffmpeg 解码成 22050Hz 单声道
+2. 用 FFT 切成低频（贝斯）、中频（旋律）、高频（鼓）三段
+3. 每 23ms 一帧，用自相关估音高，连续同音高的帧合并成音符
+4. 用音量包络的自相关估计 BPM，音符对齐到十六分音符
+5. 高频段的能量突变当鼓点，强的进 DMC、弱的进噪声
+
+这是粗扒，不是专业制谱：人声、混响、和弦会让音高检测出错，结果适合当草稿，再手工修。用内置的《小星星》测试，前 15 个音里 13 个正确。
 
 ## 实现思路
 
