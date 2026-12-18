@@ -25,6 +25,7 @@ NesApu/                 仿真器包
 ├── Score.py            乐谱文件的读写（JSON，支持音名）
 └── Gui.py              Tkinter 波形界面、音高检测、系统播放器封装
 Scores/                 乐谱文件，一首曲子一个 .json
+Music/                  用来转换的原始音频（示例：LifeFlow.mp3）
 Tools/MidiToScore.py    MIDI 转乐谱（需要 pip install mido）
 Tools/AudioToScore.py   音频转乐谱（需要 pip install numpy + ffmpeg）
 Demo.wav                示例曲的输出（可用命令重新生成）
@@ -161,6 +162,21 @@ python -m NesApu gui Scores/ShengMingLiu.json
 5. 高频段的能量突变当鼓点，强的进 DMC、弱的进噪声
 
 这是粗扒，不是专业制谱：人声、混响、和弦会让音高检测出错，结果适合当草稿，再手工修。用内置的《小星星》测试，前 15 个音里 13 个正确。
+
+### 示例：《生命流》
+
+`Music/LifeFlow.mp3` 是《明日方舟》登录界面的《生命流》，从这里下载：
+<https://static.prts.wiki/music/music/beta1_180603/m_sys_void_combine.mp3>
+
+```bash
+python Tools/AudioToScore.py Music/LifeFlow.mp3 Scores/LifeFlow.json
+python -m NesApu Scores/LifeFlow.json          # 生成 Scores/LifeFlow.wav
+python -m NesApu gui Scores/LifeFlow.json      # 界面里看波形
+```
+
+2 分 42 秒的原曲转出 469 个旋律音、439 个贝斯音、193 个鼓点。和原曲逐帧对比，中频音高走向有 73% 的帧落在 1 个半音以内。原曲是氛围编曲、没有明显鼓组，所以速度检测不可靠，这里直接按 62.5ms 的网格量化，不猜 BPM。
+
+版权属于原作者，`Music/` 里的音频和转出的 8bit 版本仅供个人学习。
 
 ## 实现思路
 

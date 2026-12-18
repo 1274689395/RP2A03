@@ -31,7 +31,8 @@ TARGET_SR = 22050          # 分析用的采样率，越低越快
 FRAME = 1024               # 每帧 46ms，够放下 55Hz 的一个周期
 HOP = 512                  # 每 23ms 一帧
 LOW_CUT, HIGH_CUT = 220, 3000    # 低/中/高频的分界
-GRID = 0.25                # 对齐到十六分音符
+SONG_BPM = 120             # 乐谱里固定写 120，只是为了换算方便
+GRID = 0.125               # 对齐到 1/32 拍，也就是 62.5 毫秒
 
 
 def decode(path, wav_path):
@@ -117,18 +118,6 @@ def analyze_notes(data, fmin, fmax):
             for n in notes if n["end"] - n["start"] > 0.08]
 
 
-def estimate_bpm(data):
-    """用音量包络的自相关猜速度：找 60~200 BPM 里最明显的周期"""
-    frames = np.array([np.sqrt((data[i:i + FRAME] ** 2).mean())
-                       for i in range(0, len(data) - FRAME, HOP)])
-    frames = frames - frames.mean()
-    corr = np.correlate(frames, frames, mode="full")[len(frames) - 1:]
-    fps = TARGET_SR / HOP
-    low, high = int(fps * 60 / 200), int(fps * 60 / 60)
-    lag = low + int(np.argmax(corr[low:high]))
-    return 60 * fps / lag
-
-
 def find_onsets(high_band):
     """高频段音量突然变大的地方就是鼓点，返回秒数列表"""
     frames = np.array([np.sqrt((high_band[i:i + FRAME] ** 2).mean())
@@ -144,9 +133,9 @@ def find_onsets(high_band):
     return onsets
 
 
-def to_track(notes, bpm, transpose=0):
+def to_track(notes, transpose=0):
     """音符列表 -> [(音高, 拍数)]，空缺补休止符"""
-    seconds_per_beat = 60 / bpm
+    seconds_per_beat = 60 / SONG_BPM
     track, time = [], 0.0
     for start, end, midi in notes:
         begin = round(start / seconds_per_beat / GRID) * GRID
@@ -160,9 +149,9 @@ def to_track(notes, bpm, transpose=0):
     return track
 
 
-def onsets_to_track(onsets, bpm, values):
-    """鼓点 -> [(音高, 拍数)]，每个鼓点响十六分音符"""
-    seconds_per_beat = 60 / bpm
+def onsets_to_track(onsets, values):
+    """鼓点 -> [(音高, 拍数)]，每个鼓点响一格"""
+    seconds_per_beat = 60 / SONG_BPM
     track, time = [], 0.0
     for i, (start, _) in enumerate(onsets):
         begin = round(start / seconds_per_beat / GRID) * GRID
@@ -183,10 +172,6 @@ def convert(path, output):
 
     bass_band, melody_band, high_band = split_bands(data)
 
-    print("正在估计速度…")
-    bpm = round(estimate_bpm(data))
-    print(f"估计 BPM = {bpm}")
-
     print("正在分析贝斯和旋律…")
     bass = analyze_notes(bass_band, fmin=40, fmax=250)      # 贝斯音域
     melody = analyze_notes(melody_band, fmin=180, fmax=1200)  # 旋律音域
@@ -201,13 +186,14 @@ def convert(path, output):
     soft = [o for o in onsets if o not in strong]
 
     song = {
-        "pulse1": to_track(melody, bpm),
-        "pulse2": to_track(melody, bpm, transpose=-12),
-        "triangle": to_track(bass, bpm),
-        "noise": onsets_to_track(soft, bpm, [0, 7]),
-        "dmc": onsets_to_track(strong, bpm, [0]),
+        "pulse1": to_track(melody),
+        "pulse2": to_track(melody, transpose=-12),
+        "triangle": to_track(bass),
+        "noise": onsets_to_track(soft, [0, 7]),
+        "dmc": onsets_to_track(strong, [0]),
     }
-    save_score(song, output, name=os.path.splitext(os.path.basename(path))[0], bpm=bpm)
+    name = os.path.splitext(os.path.basename(path))[0]
+    save_score(song, output, name=name, bpm=SONG_BPM)
     print(f"已保存 {output}")
     print(f"接着运行：python -m NesApu gui {output}")
 
