@@ -25,8 +25,11 @@ NesApu/                 仿真器包
 ├── Score.py            乐谱文件的读写（JSON，支持音名）
 ├── Pitch.py            音高检测（过零法）与音名换算
 ├── Theme.py            界面配色和音轨定义，桌面版和网页版共用
-├── Gui.py              Tkinter 桌面界面、系统播放器封装
+├── App.py              播放器：左边曲库、右边波形
+├── Gui.py              Tkinter 波形界面、系统播放器封装
 └── Web.py              导出网页版查看器（单个 HTML 文件）
+Launcher.py             打包入口（Build.bat 用它生成 exe）
+Build.bat / Build.sh    一键打包脚本
 Scores/                 乐谱文件，一首曲子一个 .json
 Music/                  用来转换的原始音频（示例：LifeFlow.mp3）
 Tools/MidiToScore.py    MIDI 转乐谱（需要 pip install mido）
@@ -42,6 +45,9 @@ Readme.md               本文件
 ```bash
 # 渲染示例曲，生成 Demo.wav
 python -m NesApu
+
+# 打开播放器（左边曲库、右边波形）
+python -m NesApu app
 
 # 打开波形界面
 python -m NesApu gui
@@ -61,6 +67,24 @@ python -m NesApu web Scores/Chiptune.json --seconds=60
 # 指定速度（BPM），会覆盖乐谱里写的速度
 python -m NesApu gui 140
 ```
+
+## 打包成 exe
+
+不想装 Python 的话，在 Windows 上双击 `Build.bat` 就行，它会自动装 PyInstaller 并打包：
+
+```
+dist\RP2A03.exe
+```
+
+这个 exe 是单文件、带界面、不需要 Python 环境。双击打开后：
+
+- 左边是**曲库列表**，列出 `Scores` 文件夹里的所有乐谱，点一下换歌
+- 右边是六条通道波形、播放进度条和实时音高
+- 下方「打开乐谱…」可以临时打开放在任何位置的 json
+
+第一次运行会在 exe 旁边生成 `Scores` 文件夹并放进去三个示例乐谱；把新转出来的 json 丢进去，重启程序就会出现在列表里。
+
+Linux / macOS 用 `./Build.sh`，产物是 `dist/RP2A03`。
 
 ## 网页版查看器
 

@@ -2,6 +2,7 @@
 命令行入口：
 
     python -m NesApu                            内置示例曲，保存为 Demo.wav
+    python -m NesApu app                        打开播放器：左边曲库、右边波形
     python -m NesApu gui                        打开桌面查看器（需要图形界面）
     python -m NesApu web                        导出网页查看器（不需要图形界面）
     python -m NesApu Scores/Chiptune.json       渲染指定的乐谱文件
@@ -22,6 +23,12 @@ from .Song import demo_song, render_channels
 
 def main():
     args = sys.argv[1:]
+
+    if "app" in args:                                # 播放器：带曲库列表
+        from .App import run
+        run()
+        return
+
     score_path = next((a for a in args if a.endswith(".json")), None)
     bpm = next((int(a) for a in args if a.isdigit()), None)
     seconds_arg = next((a.split("=")[1] for a in args if a.startswith("--seconds=")), None)

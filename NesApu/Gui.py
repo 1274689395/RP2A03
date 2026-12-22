@@ -87,8 +87,9 @@ class Player:
 
 # ---------- 主窗口 ----------
 class ApuViewer:
-    def __init__(self, root, channels):
-        self.root = root
+    def __init__(self, parent, channels):
+        self.root = parent
+        self.is_window = isinstance(parent, tk.Tk)   # 直接当窗口用，还是塞进别人的界面里
         self.channels = channels
         self.duration = len(channels["mix"]) / SAMPLE_RATE
 
@@ -112,10 +113,11 @@ class ApuViewer:
 
     # ----- 界面布局 -----
     def build_widgets(self):
-        self.root.title("RP2A03 波形查看器")
+        if self.is_window:                       # 只有自己当窗口时才管标题和尺寸
+            self.root.title("RP2A03 波形查看器")
+            self.root.geometry("1180x700")
+            self.root.minsize(880, 520)
         self.root.configure(bg=BACKGROUND)
-        self.root.geometry("1180x700")
-        self.root.minsize(880, 520)
         self.build_toolbar()
 
         main = tk.Frame(self.root, bg=BACKGROUND)
@@ -128,10 +130,19 @@ class ApuViewer:
 
         self.build_side_panel(main)
 
-        self.root.bind("<space>", lambda e: self.toggle())
-        self.root.bind("<Left>", lambda e: self.seek(self.position - 5))
-        self.root.bind("<Right>", lambda e: self.seek(self.position + 5))
-        self.root.bind("<Home>", lambda e: self.seek(0))
+        top = self.root if self.is_window else self.root.winfo_toplevel()
+        top.bind("<space>", lambda e: self.toggle())
+        top.bind("<Left>", lambda e: self.seek(self.position - 5))
+        top.bind("<Right>", lambda e: self.seek(self.position + 5))
+        top.bind("<Home>", lambda e: self.seek(0))
+
+    def load(self, channels):
+        """换一首曲子：停掉播放、换数据、重画"""
+        self.stop()
+        self.channels = channels
+        self.duration = len(channels["mix"]) / SAMPLE_RATE
+        self.last_reading = ("--", 0.0, 0.0)
+        self.redraw()
 
     def build_toolbar(self):
         bar = tk.Frame(self.root, bg=PANEL, padx=10, pady=6)
