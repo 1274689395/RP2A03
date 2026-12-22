@@ -5,6 +5,9 @@
 播放声音交给系统自带的播放器（Windows winsound、macOS afplay、Linux aplay/paplay/ffplay）。
 
     viewer = ApuViewer(tk.Tk(), channels)   # channels 来自 Song.render_channels
+
+为了让界面永远不卡，波形包络和电平数据在 load 的时候一次算好，
+之后不管怎么拖窗口、换歌，都只是把几千个数字搬上画布，不再碰几百万采样点。
 """
 
 import math
@@ -15,6 +18,8 @@ import sys
 import tempfile
 import time
 import tkinter as tk
+
+import numpy as np
 
 from .Channels import SAMPLE_RATE
 from .Mixer import write_wav
@@ -28,6 +33,8 @@ NOTE_FONT = ("Helvetica", 20, "bold")
 
 LED_HEIGHT = 12      # 每条轨道底部电平条的高度
 LED_COUNT = 26       # 电平条分成多少格
+ENVELOPE_COLUMNS = 8192    # 每条轨道先压成这么多列，窗口缩放时再从这里重采样
+RMS_BLOCK = 512            # 电平表用的分块长度（采样点）
 
 
 def led_color(index):
@@ -39,26 +46,51 @@ def led_color(index):
     return "#4ec9b0"
 
 
-def loudness_reference(buf, block=2048):
+# ---------- 数据预处理 ----------
+def envelope(buf, columns=ENVELOPE_COLUMNS):
+    """把波形压成 columns 列的 (最小值, 最大值)，一次算完，画图时直接取"""
+    buf = np.asarray(buf, dtype=np.float32)
+    if len(buf) < columns:                       # 太短的曲子就按采样点直接画
+        return buf, buf
+    return np.minimum.reduceat(buf, (np.arange(columns) * len(buf)) // columns), \
+        np.maximum.reduceat(buf, (np.arange(columns) * len(buf)) // columns)
+
+
+def block_rms(buf, block=RMS_BLOCK):
+    """分块算均方根，电平表按播放头去查表，不用再扫原始采样"""
+    buf = np.asarray(buf, dtype=np.float32)
+    count = max(len(buf) // block, 1)
+    squares = np.asarray(buf[:count * block], dtype=np.float64) ** 2
+    return np.sqrt(squares.reshape(count, block).mean(axis=1))
+
+
+def loudness_reference(rms):
     """取整条轨道响度的 90% 分位当满格参考，这样安静段落电平条会明显变短"""
-    values = []
-    for start in range(0, max(len(buf) - block, 1), block * 2):
-        seg = buf[start:start + block]
-        values.append(math.sqrt(sum(x * x for x in seg) / len(seg)))
-    values.sort()
-    return values[int(len(values) * 0.9)] or 1.0
+    return float(np.percentile(rms, 90)) or 1.0
 
 
-# ---------- 画图用的小工具 ----------
-def waveform_envelope(buf, width):
-    """把波形压成 width 列，每列记录 (最小值, 最大值)，画出来就是 Audition 那种轮廓"""
-    envelope = []
-    for x in range(width):
-        left = int(x * len(buf) / width)
-        right = max(int((x + 1) * len(buf) / width), left + 1)
-        column = buf[left:right]
-        envelope.append((min(column), max(column)))
-    return envelope
+def resample_envelope(low, high, width):
+    """把 8192 列的包络合并到 width 列，每列取这期间的最小值和最大值"""
+    starts = (np.arange(width) * len(low)) // width
+    return np.minimum.reduceat(low, starts), np.maximum.reduceat(high, starts)
+
+
+def analyse(channels):
+    """把六条轨道压成画图用的包络和电平表数据（在后台线程里做，界面线程只负责显示）"""
+    envelopes, levels, peaks = {}, {}, {}
+    for name, _label, _color in LANES:
+        buf = channels[name]
+        envelopes[name] = envelope(buf)
+        levels[name] = block_rms(buf)
+        peaks[name] = loudness_reference(levels[name])
+    return envelopes, levels, peaks
+
+
+def prepare(channels):
+    """渲染结果 -> 界面需要的数据：混音波形 + 各轨道的包络/电平/峰值"""
+    view = {"mix": np.asarray(channels["mix"], dtype=np.float32)}
+    view["envelopes"], view["rms"], view["peaks"] = analyse(channels)
+    return view
 
 
 def ruler_step(duration, width):
@@ -112,8 +144,6 @@ class ApuViewer:
     def __init__(self, parent, channels):
         self.root = parent
         self.is_window = isinstance(parent, tk.Tk)   # 直接当窗口用，还是塞进别人的界面里
-        self.channels = channels
-        self.duration = len(channels["mix"]) / SAMPLE_RATE
 
         self.position = 0.0          # 播放头位置（秒）
         self.play_from = 0.0         # 本次播放从哪一秒开始
@@ -127,13 +157,20 @@ class ApuViewer:
         self.led_items = {}          # 每条轨道的电平格
         self.led_lit = {}            # 每条轨道当前亮了几格
         self.led_level = {}          # 平滑后的音量，用来做跳动的感觉
-        self.lane_peaks = {}         # 每条轨道的最大幅度，用来算相对音量
         self.last_reading = ("--", 0.0, 0.0)     # 音名、频率、音分
         self.last_reading_time = 0.0
         self.resize_job = None
         self.frame = 0
 
+        self.mix = np.zeros(0, dtype=np.float32)
+        self.envelopes = {}
+        self.rms = {}
+        self.peaks = {}
+        self.waveform = {}           # 当前画布宽度用的包络
+        self.duration = 1.0
+
         self.build_widgets()
+        self.load(channels)
         self.root.after(60, self.redraw)
         self.tick()
 
@@ -162,12 +199,22 @@ class ApuViewer:
         top.bind("<Right>", lambda e: self.seek(self.position + 5))
         top.bind("<Home>", lambda e: self.seek(0))
 
-    def load(self, channels):
-        """换一首曲子：停掉播放、换数据、重画"""
+    def load(self, data):
+        """换一首曲子：停掉播放、换数据、重画。data 可以是 render_channels 的结果，也可以是 prepare 过的"""
         self.stop()
-        self.channels = channels
-        self.duration = len(channels["mix"]) / SAMPLE_RATE
+        self.mix = np.asarray(data["mix"], dtype=np.float32)
+        self.duration = max(len(self.mix) / SAMPLE_RATE, 0.001)
         self.last_reading = ("--", 0.0, 0.0)
+
+        if "envelopes" in data:                 # 后台线程已经算好了
+            self.envelopes = data["envelopes"]
+            self.rms = data["rms"]
+            self.peaks = data["peaks"]
+        else:
+            self.envelopes, self.rms, self.peaks = analyse(data)
+        self.waveform = {}
+        self.led_lit = {}
+        self.led_level = {}
         self.redraw()
 
     def build_toolbar(self):
@@ -212,7 +259,7 @@ class ApuViewer:
     def on_resize(self, _event=None):
         if self.resize_job:
             self.root.after_cancel(self.resize_job)
-        self.resize_job = self.root.after(120, self.redraw)   # 拖动窗口时等一等再重画
+        self.resize_job = self.root.after(100, self.redraw)   # 拖动窗口时等一等再重画
 
     def redraw(self):
         self.resize_job = None
@@ -223,6 +270,8 @@ class ApuViewer:
         self.led_lit = {}
         self.lane_top = 24
         self.lane_height = (height - self.lane_top - 2) / len(LANES)
+        for name, _label, _color in LANES:               # 先把包络重采样到画布宽度
+            self.waveform[name] = resample_envelope(*self.envelopes[name], width)
         self.draw_lane_backgrounds(width, height)
         self.draw_time_ruler(width, height)
         self.draw_waveforms(width)
@@ -252,16 +301,17 @@ class ApuViewer:
             top = self.lane_top + i * self.lane_height
             wave_height = self.lane_height - LED_HEIGHT          # 底部留给电平条
             middle = top + wave_height / 2
-            buf = self.channels[name]
-            peak = max(abs(min(buf)), abs(max(buf))) or 1.0
-            self.lane_peaks[name] = loudness_reference(buf)
-            gain = (wave_height / 2 - 5) / peak
+            low, high = self.envelope_scaled(name)
+            gain = wave_height / 2 - 5
 
             self.canvas.create_line(0, middle, width, middle, fill="#333333")   # 零线
-            points = []
-            for x, (low, high) in enumerate(waveform_envelope(buf, width)):
-                points += (x, middle - high * gain, x, middle - low * gain)
-            self.canvas.create_line(*points, fill=color, width=1)
+            x = np.arange(width)
+            points = np.empty(width * 4)
+            points[0::4] = x
+            points[1::4] = middle - high * gain
+            points[2::4] = x
+            points[3::4] = middle - low * gain
+            self.canvas.create_line(*points.tolist(), fill=color, width=1)
 
             self.led_items[name] = self.draw_led_strip(top + wave_height + 2, width)
 
@@ -270,6 +320,12 @@ class ApuViewer:
             self.canvas.create_rectangle(8, top + 5, 8 + box, top + 21, fill="#2b2b2b", outline="")
             self.canvas.create_text(13, top + 13, text=label, anchor="w",
                                     fill=color, font=NUMBER_FONT)
+
+    def envelope_scaled(self, name):
+        """包络按各轨道自己的峰值缩放成 -1~1"""
+        low, high = self.waveform[name]
+        peak = max(abs(float(low.min())), abs(float(high.max()))) or 1.0
+        return low / peak, high / peak
 
     def draw_led_strip(self, top, width):
         """一排 LED 电平格，先全画成暗的，播放时按音量点亮"""
@@ -284,12 +340,11 @@ class ApuViewer:
 
     def lane_level(self, name):
         """当前时刻这条轨道有多响，0~1；带一点平滑，看起来像真的电平表在跳"""
-        start = int(self.position * SAMPLE_RATE)
-        seg = self.channels[name][start:start + 1024]
-        if not seg:
+        track = self.rms[name]
+        if not len(track):
             return 0.0
-        rms = math.sqrt(sum(x * x for x in seg) / len(seg))
-        target = min(1.0, rms / self.lane_peaks[name])
+        index = int(self.position * SAMPLE_RATE) // RMS_BLOCK
+        target = min(1.0, float(track[min(index, len(track) - 1)]) / self.peaks[name])
         level = self.led_level.get(name, 0.0)
         level += (target - level) * 0.45
         self.led_level[name] = level
@@ -332,11 +387,7 @@ class ApuViewer:
     def current_frequency(self):
         """依次听旋律通道，哪个通道有声就用哪个"""
         start = int(self.position * SAMPLE_RATE)
-        for name in ("pulse1", "triangle", "pulse2"):
-            freq = detect_pitch(self.channels[name], start)
-            if freq is not None:
-                return freq
-        return None
+        return detect_pitch(self.mix, start)
 
     def update_pitch(self):
         freq = self.current_frequency()
@@ -403,7 +454,7 @@ class ApuViewer:
         """从 offset 处切一段写成临时 wav 再播放，这样就不用处理播放器的定位问题"""
         self.stop_audio()
         path = os.path.join(tempfile.gettempdir(), "rp2a03_view.wav")
-        write_wav(path, self.channels["mix"][int(offset * SAMPLE_RATE):])
+        write_wav(path, self.mix[int(offset * SAMPLE_RATE):])
         self.player = Player(path)
         self.player.start()
 

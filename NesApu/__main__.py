@@ -10,6 +10,7 @@
     python -m NesApu web Scores/Demo.json       导出指定的乐谱为网页
     python -m NesApu web Scores/Demo.json --seconds=60   只导出前 60 秒
     python -m NesApu gui 140                    最后跟一个数字可以指定 BPM
+    python -m NesApu convert 生命流.mp3          把音频扒成乐谱（见 Tools/AudioToScore.py）
 """
 
 import os
@@ -27,6 +28,23 @@ def main():
     if "app" in args:                                # 播放器：带曲库列表
         from .App import run
         run()
+        return
+
+    if args and args[0] == "convert":                # 音频 -> 乐谱
+        from .Score import save_score
+        from .Transcribe import transcribe
+
+        rest = args[1:]
+        source = next((a for a in rest if not a.startswith("--")), None)
+        if not source:
+            print("用法：python -m NesApu convert 音频文件 [输出.json]")
+            return
+        bpm = next((float(a.split("=")[1]) for a in rest if a.startswith("--bpm=")), None)
+        output = next((a for a in rest if a.endswith(".json")),
+                      os.path.splitext(source)[0] + ".json")
+        name, loud_bpm, song, stats = transcribe(source, progress=lambda m: print(m[1]), bpm=bpm)
+        save_score(song, output, name=name, bpm=loud_bpm)
+        print(f"{output} 已生成：{stats}")
         return
 
     score_path = next((a for a in args if a.endswith(".json")), None)

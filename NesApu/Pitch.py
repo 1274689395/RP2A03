@@ -5,10 +5,13 @@
 
     频率 = (过零次数 - 1) / (2 × 首尾过零点的时间差)
 
-过零点用线性插值定位，精度足够显示音名。
+过零点用线性插值定位，精度足够显示音名。整个过程用 numpy 一次算完，
+界面上每 100 毫秒刷新一次也不会拖慢播放。
 """
 
 import math
+
+import numpy as np
 
 from .Channels import SAMPLE_RATE
 
@@ -17,26 +20,25 @@ NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 
 def detect_pitch(buf, start, size=3072, sr=SAMPLE_RATE):
     """返回从 buf[start] 开始这一小段的频率，静音或判断不出时返回 None"""
-    seg = buf[start:start + size]
+    seg = np.asarray(buf[start:start + size], dtype=np.float32)
     if len(seg) < 256:
         return None
-    hi, lo = max(seg), min(seg)
+    hi, lo = float(seg.max()), float(seg.min())
     if hi - lo < 2:                      # 幅度太小，当作静音
         return None
 
-    mid = (hi + lo) / 2
-    crossings = []
-    prev = seg[0] - mid
-    for i in range(1, len(seg)):
-        cur = seg[i] - mid
-        if (prev < 0) != (cur < 0):
-            crossings.append(i - 1 + (-prev) / (cur - prev))
-        prev = cur
-
-    if len(crossings) < 4:
+    shifted = seg - (hi + lo) / 2
+    signs = shifted[:-1] < 0
+    crossing = np.nonzero(signs != (shifted[1:] < 0))[0]
+    if len(crossing) < 4:
         return None
-    span = crossings[-1] - crossings[0]
-    freq = (len(crossings) - 1) * sr / (2 * span)
+
+    before, after = shifted[crossing], shifted[crossing + 1]
+    points = crossing + (-before / (after - before))      # 线性插值出过零位置
+    span = points[-1] - points[0]
+    if span <= 0:
+        return None
+    freq = (len(points) - 1) * sr / (2 * span)
     return freq if 30 < freq < 4000 else None
 
 
@@ -55,8 +57,9 @@ def midi_to_name(midi):
 
 def pitch_track(buf, step=0.05, sr=SAMPLE_RATE):
     """把整条波形按固定间隔扫一遍，返回每个时刻的音高（MIDI 的十倍，0 表示没有）"""
+    hop = int(step * sr)
     track = []
-    for start in range(0, len(buf), int(step * sr)):
+    for start in range(0, len(buf), hop):
         freq = detect_pitch(buf, start, sr=sr)
         track.append(round((69 + 12 * math.log2(freq / 440)) * 10) if freq else 0)
     return track

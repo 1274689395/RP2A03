@@ -12,30 +12,28 @@
 音高用 MIDI 数字（60 = 中央 C），None 表示休止；拍数可以是小数。
 """
 
-import math
+import numpy as np
 
-from .Channels import DMC, Noise, Pulse, Triangle, SAMPLE_RATE, dmc_decode, dmc_encode
+from .Channels import (CPU_CLOCK, DMC_CYCLES, SAMPLE_RATE, dmc_decode, dmc_encode,
+                       dmc_wave, noise_wave, pulse_wave, triangle_wave)
 from .Mixer import mix
 
 TAIL_SECONDS = 0.6       # 曲尾多留一点时间，让最后一个音自然衰减
+CHANNELS = ("pulse1", "pulse2", "triangle", "noise", "dmc")
 
 
-def render_track(track, channel, buf, seconds_per_beat):
-    """把一条轨道上的音符依次画进 buf"""
-    time = 0.0
-    for note, beats in track:
-        if note is not None:
-            start = int(time * SAMPLE_RATE)
-            length = int(beats * seconds_per_beat * SAMPLE_RATE)
-            channel.play_note(buf, start, length, note)
-        time += beats * seconds_per_beat
+def make_kick(rate, ms=110):
+    """合成一段底鼓：音高快速下滑 + 音量指数衰减。rate 是 DMC 的播放速率"""
+    t = np.arange(int(rate * ms / 1000)) / rate
+    freq = 55 + 150 * np.exp(-t * 40)
+    phase = np.cumsum(2 * np.pi * freq / rate)
+    return (64 + 60 * np.sin(phase) * np.exp(-t * 32)).astype(np.int32)
 
 
-def make_drum_channel():
-    """给 DMC 通道装一个合成出来的底鼓采样，走一遍真正的 1bit 编解码"""
-    channel = DMC(rate_index=15)
-    channel.load(dmc_decode(dmc_encode(make_kick(channel.rate))))
-    return channel
+def drum_sample(rate_index=15):
+    """给 DMC 通道准备一个合成出来的底鼓采样，走一遍真正的 1bit 编解码"""
+    rate = CPU_CLOCK / DMC_CYCLES[rate_index]
+    return dmc_decode(dmc_encode(make_kick(rate)))
 
 
 def render_channels(song, bpm=120):
@@ -43,23 +41,22 @@ def render_channels(song, bpm=120):
     渲染整首曲子，返回一个字典：
         pulse1 / pulse2 / triangle / noise / dmc   各通道单独的波形
         mix                                        混音后的最终波形
+    每一条都是 numpy 的 float32 数组，长度相同。
     """
     seconds_per_beat = 60.0 / bpm
-    total_beats = max(sum(beats for note, beats in track) for track in song.values())
+    total_beats = max([sum(beats for note, beats in track) for track in song.values()] or [0])
     total_samples = int((total_beats * seconds_per_beat + TAIL_SECONDS) * SAMPLE_RATE)
 
-    channels = {
-        "pulse1": Pulse(duty_index=2, volume=15),    # 50% 占空比，音色最“方”
-        "pulse2": Pulse(duty_index=1, volume=7),     # 25% 占空比，声音更细
-        "triangle": Triangle(),
-        "noise": Noise(volume=9),
-        "dmc": make_drum_channel(),
+    def track(name):
+        return song.get(name, [])
+
+    buffers = {
+        "pulse1": pulse_wave(track("pulse1"), seconds_per_beat, total_samples, duty=0.5, volume=15),
+        "pulse2": pulse_wave(track("pulse2"), seconds_per_beat, total_samples, duty=0.25, volume=7),
+        "triangle": triangle_wave(track("triangle"), seconds_per_beat, total_samples),
+        "noise": noise_wave(track("noise"), seconds_per_beat, total_samples, volume=9),
+        "dmc": dmc_wave(track("dmc"), seconds_per_beat, total_samples, drum_sample()),
     }
-
-    buffers = {name: [0.0] * total_samples for name in channels}
-    for name, channel in channels.items():
-        render_track(song.get(name, []), channel, buffers[name], seconds_per_beat)
-
     buffers["mix"] = mix(buffers)
     return buffers
 
@@ -67,17 +64,6 @@ def render_channels(song, bpm=120):
 def render_song(song, bpm=120):
     """只要最终混音波形时用这个方法"""
     return render_channels(song, bpm)["mix"]
-
-
-def make_kick(rate, ms=110):
-    """合成一段底鼓：音高快速下滑 + 音量指数衰减。rate 是 DMC 的播放速率"""
-    out, phase = [], 0.0
-    for i in range(int(rate * ms / 1000)):
-        t = i / rate
-        freq = 55 + 150 * math.exp(-t * 40)
-        phase += 2 * math.pi * freq / rate
-        out.append(int(64 + 60 * math.sin(phase) * math.exp(-t * 32)))
-    return out
 
 
 def demo_song():

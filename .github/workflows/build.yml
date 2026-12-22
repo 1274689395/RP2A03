@@ -13,10 +13,25 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install PyInstaller
-        run: python -m pip install --upgrade pyinstaller
+      - name: Install dependencies
+        run: python -m pip install --upgrade pyinstaller numpy soundfile
+      - name: Smoke test
+        run: |
+          python -m NesApu Scores/Demo.json
+          python -m NesApu convert Music/LifeFlow.mp3 SmokeTest.json
       - name: Build
-        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name RP2A03 --add-data "Scores;Scores" Launcher.py
+        run: >
+          python -m PyInstaller --noconfirm --clean --onefile --windowed
+          --name RP2A03 --add-data "Scores;Scores"
+          --collect-data soundfile --collect-binaries soundfile
+          Launcher.py
+      - name: Self test
+        shell: pwsh
+        run: |
+          .\dist\RP2A03.exe --selftest
+          if (!(Test-Path selftest.log)) { throw "exe 没有输出 selftest.log" }
+          Get-Content selftest.log
+          if (Select-String -Path selftest.log -Pattern "Traceback" -Quiet) { throw "自检失败" }
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
