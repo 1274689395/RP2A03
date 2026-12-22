@@ -23,15 +23,15 @@ jobs:
         run: >
           python -m PyInstaller --noconfirm --clean --onefile --windowed
           --name RP2A03 --add-data "Scores;Scores"
-          --collect-data soundfile --collect-binaries soundfile
           Launcher.py
       - name: Self test
         shell: pwsh
         run: |
-          .\dist\RP2A03.exe --selftest
+          $process = Start-Process -FilePath .\dist\RP2A03.exe -ArgumentList "--selftest" -Wait -PassThru
           if (!(Test-Path selftest.log)) { throw "exe 没有输出 selftest.log" }
           Get-Content selftest.log
-          if (Select-String -Path selftest.log -Pattern "Traceback" -Quiet) { throw "自检失败" }
+          if ($process.ExitCode -ne 0) { throw "自检退出码 $($process.ExitCode)" }
+          if (Select-String -Path selftest.log -Pattern "Traceback|skipped" -Quiet) { throw "自检失败" }
       - name: Upload
         uses: actions/upload-artifact@v4
         with:

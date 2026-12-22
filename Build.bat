@@ -6,7 +6,7 @@ python -m pip install --upgrade pyinstaller numpy soundfile
 if errorlevel 1 goto fail
 
 echo [2/2] Building dist\RP2A03.exe ...
-python -m pyinstaller --noconfirm --clean --onefile --windowed --name RP2A03 --add-data "Scores;Scores" --collect-data soundfile --collect-binaries soundfile Launcher.py
+python -m pyinstaller --noconfirm --clean --onefile --windowed --name RP2A03 --add-data "Scores;Scores" Launcher.py
 if errorlevel 1 goto fail
 
 echo.
