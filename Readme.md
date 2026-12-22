@@ -70,7 +70,11 @@ python -m NesApu gui 140
 
 ## 打包成 exe
 
-不想装 Python 的话，在 Windows 上双击 `Build.bat` 就行，它会自动装 PyInstaller 并打包：
+**直接用现成的**：仓库根目录的 `RP2A03.exe`（23MB，Windows 64 位）是打包好的单文件程序，下载下来双击即可，不需要 Python。
+
+它由 GitHub Actions 在 Windows 环境里自动构建（见 `.github/workflows/build.yml`），每次推送代码都会重新打包。
+
+想自己打包，在 Windows 上双击 `Build.bat`：
 
 ```
 dist\RP2A03.exe
