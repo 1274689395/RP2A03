@@ -23,6 +23,8 @@ from .Song import demo_song, render_channels
 
 
 def main():
+    if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")   # Windows 控制台默认不是 UTF-8
     args = sys.argv[1:]
 
     if "app" in args:                                # 播放器：带曲库列表

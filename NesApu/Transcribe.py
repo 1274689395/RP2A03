@@ -66,7 +66,8 @@ def load_audio(path):
         except Exception as exc:                     # 换下一种解码器
             errors.append(f"{reader.__name__}: {exc}")
     else:
-        raise RuntimeError("这个文件解不开：\n" + "\n".join(errors))
+        raise RuntimeError("这个文件解不开（m4a/aac 需要先装 ffmpeg，或者先转成 mp3/wav）：\n"
+                           + "\n".join(errors))
 
     if data.ndim > 1:
         data = data.mean(axis=1)
@@ -438,10 +439,11 @@ def place(pitch_class, low, high):
     return note
 
 
-def arpeggio_track(chords, active=None, offset_beats=0.0, beats_per_chord=1.0):
+def arpeggio_track(chords, active=None, offset_beats=0.0, beats_per_chord=1.0, levels=None):
     """
     和弦 -> 琶音。NES 的方波同时只能发一个音，要把和弦弹出来就靠快速琶音：
-    每拍四个十六分音符，按 根音-五度-三度-五度 循环。静音的小节直接休止。
+    响的地方每拍四个十六分音符（根音-三度-五度-高八度根音），
+    曲子变轻的地方自动减成两个音、一个音，甚至休止——这样才有原曲的强弱起伏。
     """
     track = []
     if offset_beats > 0:                                    # 第一拍之前留一小段休止
@@ -450,10 +452,20 @@ def arpeggio_track(chords, active=None, offset_beats=0.0, beats_per_chord=1.0):
         if active is not None and not active[index]:
             track.append((None, round(beats_per_chord, 4)))
             continue
+        order = [0, 1, 2, 3]
+        if levels is not None:
+            ratio = levels[index]
+            if ratio < 0.55:                                # 很轻的段落干脆不弹
+                track.append((None, round(beats_per_chord, 4)))
+                continue
+            if ratio < 0.8:
+                order = [0]
+            elif ratio < 1.05:
+                order = [0, 2]
+
         tones = sorted((root + offset) % 12 for offset in offsets)
         pitches = [place(tone, 55, 70) for tone in tones]        # G3 ~ A#4 之间
         pitches.append(pitches[0])                              # 最后回到根音
-        order = [0, 1, 2, 3]
         span = beats_per_chord / len(order)
         for slot in order:
             track.append((pitches[slot], round(span, 4)))
@@ -487,11 +499,13 @@ def chord_frames(chroma_map, bpm, phase, duration, bass_pitch=None):
 
 
 def active_beats(energy, bpm, phase, duration, gate):
-    """每一拍是不是“有声音”，静音段落就不要弹琶音了"""
+    """每一拍的响度水平：静音的是 0，响的是相对自身中位数的倍数（用来做强弱）"""
     beats = max(1, int(duration * bpm / 60))
     frames = np.clip(((phase + np.arange(beats) * 60 / bpm) * FRAME_RATE).astype(int),
                      0, len(energy) - 1)
-    return gate[frames]
+    loud = energy[frames]
+    level = loud / (float(np.median(loud[gate[frames]])) + 1e-9) if gate[frames].any() else loud * 0
+    return gate[frames], level
 
 
 def transcribe(path, progress=None, bpm=None):
@@ -533,7 +547,7 @@ def transcribe(path, progress=None, bpm=None):
     notify(("progress", "正在识别和声…"))
     chroma_map = smooth_chroma(chroma(mag))
     chords, _ = chord_frames(chroma_map, bpm, phase, duration, bass)
-    active = active_beats(energy, bpm, phase, duration, gate)
+    active, level = active_beats(energy, bpm, phase, duration, gate)
 
     notify(("progress", "正在找鼓点…"))
     noise_hits, kick_hits, peaks = drum_hits(mag, flux)
@@ -541,7 +555,7 @@ def transcribe(path, progress=None, bpm=None):
     notify(("progress", "正在整理乐谱…"))
     song = {
         "pulse1": quantize(melody_events, bpm),
-        "pulse2": arpeggio_track(chords, active, offset_beats=phase * bpm / 60),
+        "pulse2": arpeggio_track(chords, active, offset_beats=phase * bpm / 60, levels=level),
         "triangle": quantize(bass_events, bpm),
         "noise": hits_to_track(noise_hits, bpm, length=0.125),
         "dmc": hits_to_track(kick_hits, bpm, length=0.25),
