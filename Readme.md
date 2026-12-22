@@ -23,7 +23,10 @@ NesApu/                 仿真器包
 ├── Mixer.py            非线性混音、高通滤波、归一化、写 wav
 ├── Song.py             乐谱渲染成波形，示例曲《小星星》
 ├── Score.py            乐谱文件的读写（JSON，支持音名）
-└── Gui.py              Tkinter 波形界面、音高检测、系统播放器封装
+├── Pitch.py            音高检测（过零法）与音名换算
+├── Theme.py            界面配色和音轨定义，桌面版和网页版共用
+├── Gui.py              Tkinter 桌面界面、系统播放器封装
+└── Web.py              导出网页版查看器（单个 HTML 文件）
 Scores/                 乐谱文件，一首曲子一个 .json
 Music/                  用来转换的原始音频（示例：LifeFlow.mp3）
 Tools/MidiToScore.py    MIDI 转乐谱（需要 pip install mido）
@@ -49,11 +52,27 @@ python -m NesApu Scores/Chiptune.json
 # 在界面里打开乐谱文件
 python -m NesApu gui Scores/Chiptune.json
 
+# 导出网页版查看器（不需要图形界面）
+python -m NesApu web Scores/Chiptune.json
+
+# 只导出前 60 秒，文件小一些
+python -m NesApu web Scores/Chiptune.json --seconds=60
+
 # 指定速度（BPM），会覆盖乐谱里写的速度
 python -m NesApu gui 140
 ```
 
+## 网页版查看器
+
+`python -m NesApu web 乐谱.json` 会生成一个同名的 `.html`，**双击用浏览器打开就能看波形、听声音**。音频以 base64 内嵌在页面里，所以不需要起服务器，也可以直接丢到任意静态托管上。
+
+界面和桌面版一致：左边六条音轨波形，右边竖向进度条和实时音高，空格播放、←→ 快进快退、点击定位。适合在没有图形界面的机器上用——生成 HTML 只需要 Python，看图听声交给浏览器。
+
+现成的两个：`Scores/Chiptune.html`（884KB）和 `Scores/LifeFlow.html`（9MB，内嵌了完整音频）。
+
 ## 界面操作
+
+桌面版和网页版的操作一样：
 
 | 操作 | 效果 |
 |---|---|

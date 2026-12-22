@@ -18,62 +18,13 @@ import tkinter as tk
 
 from .Channels import SAMPLE_RATE
 from .Mixer import write_wav
+from .Pitch import detect_pitch, freq_to_note
+from .Theme import BACKGROUND, CURSOR, DIM, GRID, LANES, PANEL, TEXT
 
-# 配色和字体
-BACKGROUND, PANEL, GRID = "#1b1b1b", "#232323", "#2f2f2f"
-TEXT, DIM, CURSOR = "#c8c8c8", "#7a7a7a", "#ffd866"
 UI_FONT = ("Helvetica", 9)
 SMALL_FONT = ("Helvetica", 8)
 NUMBER_FONT = ("Courier", 10)
 NOTE_FONT = ("Helvetica", 20, "bold")
-
-LANES = (
-    ("pulse1", "PULSE1", "#4ec9b0"),
-    ("pulse2", "PULSE2", "#5b9bd5"),
-    ("triangle", "TRIANGLE", "#d7ba7d"),
-    ("noise", "NOISE", "#ce9178"),
-    ("dmc", "DMC", "#c586c0"),
-    ("mix", "MIX", "#9cdcfe"),
-)
-NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
-
-
-# ---------- 音高估计 ----------
-def detect_pitch(buf, start, size=3072, sr=SAMPLE_RATE):
-    """
-    数过零次数来估频率：方波和三角波每个周期正好穿过中点两次，
-    所以 频率 = (过零次数 - 1) / (2 × 首尾过零点的时间差)。
-    过零点用线性插值定位，精度足够显示音名。
-    """
-    seg = buf[start:start + size]
-    if len(seg) < 256:
-        return None
-    hi, lo = max(seg), min(seg)
-    if hi - lo < 2:                      # 幅度太小，当作静音
-        return None
-
-    mid = (hi + lo) / 2
-    crossings = []
-    prev = seg[0] - mid
-    for i in range(1, len(seg)):
-        cur = seg[i] - mid
-        if (prev < 0) != (cur < 0):
-            crossings.append(i - 1 + (-prev) / (cur - prev))
-        prev = cur
-
-    if len(crossings) < 4:
-        return None
-    span = crossings[-1] - crossings[0]
-    freq = (len(crossings) - 1) * sr / (2 * span)
-    return freq if 30 < freq < 4000 else None
-
-
-def freq_to_note(freq):
-    """频率换算成音名和音分偏差，例如 442Hz -> ("A4", +7.8)"""
-    midi = 69 + 12 * math.log2(freq / 440.0)
-    nearest = int(round(midi))
-    name = NOTE_NAMES[nearest % 12] + str(nearest // 12 - 1)
-    return name, (midi - nearest) * 100
 
 
 # ---------- 画图用的小工具 ----------
