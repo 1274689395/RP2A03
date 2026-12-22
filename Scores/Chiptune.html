@@ -117,8 +117,10 @@ function drawWave() {
     ctx.fillText(fmt(t), x + 4, 13);
   }
 
+  const LED_N = 26, LED_H = 13;
   DATA.lanes.forEach((lane, i) => {
-    const top2 = top + i * laneH, mid = top2 + laneH / 2, amp = laneH / 2 - 5;
+    const top2 = top + i * laneH, waveH = laneH - LED_H;
+    const mid = top2 + waveH / 2, amp = waveH / 2 - 5;
     ctx.strokeStyle = "#333";
     ctx.beginPath(); ctx.moveTo(0, mid); ctx.lineTo(w, mid); ctx.stroke();
 
@@ -137,12 +139,52 @@ function drawWave() {
     ctx.font = "11px Consolas, monospace";
     ctx.fillText(lane.label, 13, top2 + 17);
   });
+
+  // 电平条底格：先全画成暗的，播放时由 overlay 逐个点亮
+  DATA.lanes.forEach((lane, i) => {
+    const y = top + i * laneH + laneH - LED_H;
+    const cell = (w - 20) / LED_N;
+    for (let k = 0; k < LED_N; k++) {
+      ctx.fillStyle = "#262626";
+      ctx.fillRect(10 + k * cell + 1, y, cell - 2, 9);
+    }
+  });
   drawPlayhead();
+}
+
+const LED_N = 26, LED_H = 13;
+const levels = DATA.lanes.map(() => 0);
+
+function ledColor(index) {
+  if (index >= LED_N - 3) return "#ff5f56";
+  if (index >= LED_N - 8) return "#ffd866";
+  return "#4ec9b0";
+}
+
+function drawLeds() {
+  const w = plot.clientWidth, h = plot.clientHeight;
+  const top = 22, laneH = (h - top) / DATA.lanes.length;
+  const cell = (w - 20) / LED_N;
+  const column = Math.max(0, Math.min(DATA.columns - 1,
+                          Math.floor(audio.currentTime / DATA.duration * DATA.columns)));
+
+  DATA.lanes.forEach((lane, i) => {
+    const at = column * 2;
+    const amp = Math.max(Math.abs(lane.data[at]), Math.abs(lane.data[at + 1])) / 100;
+    levels[i] += (amp - levels[i]) * 0.35;      // 平滑一下，看起来像真的电平表
+    const lit = Math.round(levels[i] * LED_N);
+    const y = top + i * laneH + laneH - LED_H;
+    for (let k = 0; k < lit; k++) {
+      octx.fillStyle = ledColor(k);
+      octx.fillRect(10 + k * cell + 1, y, cell - 2, 9);
+    }
+  });
 }
 
 function drawPlayhead() {
   const w = plot.clientWidth, h = plot.clientHeight;
   octx.clearRect(0, 0, w, h);
+  drawLeds();
   const x = Math.min(audio.currentTime, DATA.duration) / DATA.duration * w;
   octx.strokeStyle = "#ffd866";
   octx.lineWidth = 1;

@@ -26,6 +26,28 @@ SMALL_FONT = ("Helvetica", 8)
 NUMBER_FONT = ("Courier", 10)
 NOTE_FONT = ("Helvetica", 20, "bold")
 
+LED_HEIGHT = 12      # 每条轨道底部电平条的高度
+LED_COUNT = 26       # 电平条分成多少格
+
+
+def led_color(index):
+    """电平条的颜色：正常是绿色，接近满格转黄，最后几格红色"""
+    if index >= LED_COUNT - 3:
+        return "#ff5f56"
+    if index >= LED_COUNT - 8:
+        return "#ffd866"
+    return "#4ec9b0"
+
+
+def loudness_reference(buf, block=2048):
+    """取整条轨道响度的 90% 分位当满格参考，这样安静段落电平条会明显变短"""
+    values = []
+    for start in range(0, max(len(buf) - block, 1), block * 2):
+        seg = buf[start:start + block]
+        values.append(math.sqrt(sum(x * x for x in seg) / len(seg)))
+    values.sort()
+    return values[int(len(values) * 0.9)] or 1.0
+
 
 # ---------- 画图用的小工具 ----------
 def waveform_envelope(buf, width):
@@ -102,6 +124,10 @@ class ApuViewer:
         self.playhead = None         # 画布上那条黄色竖线
         self.progress_fill = None
         self.progress_head = None
+        self.led_items = {}          # 每条轨道的电平格
+        self.led_lit = {}            # 每条轨道当前亮了几格
+        self.led_level = {}          # 平滑后的音量，用来做跳动的感觉
+        self.lane_peaks = {}         # 每条轨道的最大幅度，用来算相对音量
         self.last_reading = ("--", 0.0, 0.0)     # 音名、频率、音分
         self.last_reading_time = 0.0
         self.resize_job = None
@@ -194,6 +220,7 @@ class ApuViewer:
         if width < 80 or height < 80:
             return
         self.canvas.delete("all")
+        self.led_lit = {}
         self.lane_top = 24
         self.lane_height = (height - self.lane_top - 2) / len(LANES)
         self.draw_lane_backgrounds(width, height)
@@ -220,12 +247,15 @@ class ApuViewer:
             t += step
 
     def draw_waveforms(self, width):
+        self.led_items = {}
         for i, (name, label, color) in enumerate(LANES):
             top = self.lane_top + i * self.lane_height
-            middle = top + self.lane_height / 2
+            wave_height = self.lane_height - LED_HEIGHT          # 底部留给电平条
+            middle = top + wave_height / 2
             buf = self.channels[name]
             peak = max(abs(min(buf)), abs(max(buf))) or 1.0
-            gain = (self.lane_height / 2 - 5) / peak
+            self.lane_peaks[name] = loudness_reference(buf)
+            gain = (wave_height / 2 - 5) / peak
 
             self.canvas.create_line(0, middle, width, middle, fill="#333333")   # 零线
             points = []
@@ -233,11 +263,47 @@ class ApuViewer:
                 points += (x, middle - high * gain, x, middle - low * gain)
             self.canvas.create_line(*points, fill=color, width=1)
 
+            self.led_items[name] = self.draw_led_strip(top + wave_height + 2, width)
+
             # 通道名垫一个底色块，免得被波形糊住
             box = 9 + 7 * len(label)
             self.canvas.create_rectangle(8, top + 5, 8 + box, top + 21, fill="#2b2b2b", outline="")
             self.canvas.create_text(13, top + 13, text=label, anchor="w",
                                     fill=color, font=NUMBER_FONT)
+
+    def draw_led_strip(self, top, width):
+        """一排 LED 电平格，先全画成暗的，播放时按音量点亮"""
+        items = []
+        left, right = 10, width - 10
+        step = (right - left) / LED_COUNT
+        for i in range(LED_COUNT):
+            x = left + i * step
+            items.append(self.canvas.create_rectangle(x + 1, top, x + step - 2, top + LED_HEIGHT - 4,
+                                                      fill="#262626", outline=""))
+        return items
+
+    def lane_level(self, name):
+        """当前时刻这条轨道有多响，0~1；带一点平滑，看起来像真的电平表在跳"""
+        start = int(self.position * SAMPLE_RATE)
+        seg = self.channels[name][start:start + 1024]
+        if not seg:
+            return 0.0
+        rms = math.sqrt(sum(x * x for x in seg) / len(seg))
+        target = min(1.0, rms / self.lane_peaks[name])
+        level = self.led_level.get(name, 0.0)
+        level += (target - level) * 0.45
+        self.led_level[name] = level
+        return level
+
+    def update_leds(self):
+        """按当前音量点亮电平格，格数没变就不重画，省得闪"""
+        for name, items in self.led_items.items():
+            lit = int(self.lane_level(name) * LED_COUNT)
+            if self.led_lit.get(name) == lit:
+                continue
+            self.led_lit[name] = lit
+            for i, item in enumerate(items):
+                self.canvas.itemconfig(item, fill=led_color(i) if i < lit else "#262626")
 
     def draw_playhead(self):
         if self.playhead is None:
@@ -360,6 +426,7 @@ class ApuViewer:
                 self.stop()
                 return
         self.draw_playhead()
+        self.update_leds()
         self.update_progress_bar()
         self.time_label.config(text=f"{format_time(self.position)} / {format_time(self.duration)}")
         self.frame += 1
