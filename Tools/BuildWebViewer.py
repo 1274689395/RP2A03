@@ -16,10 +16,9 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-import numpy as np
 
 from NesApu import load_score, render_channels, write_wav
 
@@ -34,7 +33,7 @@ ORDER = ["MarioOverworld", "MarioUnderground", "LifeFlow", "Chiptune",
 
 def encode_mp3(samples, path):
     """混音先写成临时 wav，再交给 ffmpeg 压成 mp3"""
-    wav = os.path.join("/tmp", "web_viewer.wav")
+    wav = os.path.join(tempfile.gettempdir(), "web_viewer.wav")
     write_wav(wav, samples)
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", wav,
                     "-b:a", "128k", "-ar", "44100", "-ac", "1", path], check=True)

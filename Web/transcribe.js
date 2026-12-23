@@ -66,16 +66,27 @@
 
     const out = new Float32Array(Math.floor(data.length * target / sr));
     const step = sr / target;
+    const len = data.length;
     for (let i = 0; i < out.length; i++) {
       const position = i * step;
       const left = Math.floor(position);
       const frac = position - left;
+      if (frac === 0) {
+        // 44.1k → 22.05k 这类整数步进最常见：只要一个整数位置的滤波值，省掉一半乘加
+        let a = 0;
+        for (let k = 0; k < n; k++) {
+          const index = left + k - half;
+          if (index >= 0 && index < len) a += data[index] * kernel[k];
+        }
+        out[i] = a;
+        continue;
+      }
       // 先算两个相邻整数位置的滤波值，再线性插值（等价于"先低通再 np.interp"）
       let a = 0, b = 0;
       for (let k = 0; k < n; k++) {
         const indexA = left + k - half, indexB = indexA + 1;
-        if (indexA >= 0 && indexA < data.length) a += data[indexA] * kernel[k];
-        if (indexB >= 0 && indexB < data.length) b += data[indexB] * kernel[k];
+        if (indexA >= 0 && indexA < len) a += data[indexA] * kernel[k];
+        if (indexB >= 0 && indexB < len) b += data[indexB] * kernel[k];
       }
       out[i] = a + (b - a) * frac;
     }
@@ -87,17 +98,15 @@
     const frames = 1 + Math.max(0, data.length - N_FFT) / HOP | 0;
     const window = hanning(N_FFT);
     const out = new Float32Array(frames * BINS);
-    const re = new Float64Array(N_FFT), im = new Float64Array(N_FFT);
-    const fft = root.RP2A03.fft;
+    const buffer = new Float64Array(N_FFT);
+    const re = new Float64Array(BINS), im = new Float64Array(BINS);
+    const rfft = root.RP2A03.rfft;
     for (let f = 0; f < frames; f++) {
       const base = f * HOP;
-      for (let i = 0; i < N_FFT; i++) {
-        re[i] = (data[base + i] || 0) * window[i];
-        im[i] = 0;
-      }
-      fft(re, im);
+      for (let i = 0; i < N_FFT; i++) buffer[i] = (data[base + i] || 0) * window[i];
+      rfft(buffer, re, im);
       const offset = f * BINS;
-      for (let k = 0; k < BINS; k++) out[offset + k] = Math.hypot(re[k], im[k]);
+      for (let k = 0; k < BINS; k++) out[offset + k] = Math.sqrt(re[k] * re[k] + im[k] * im[k]);
     }
     return { frames, bins: BINS, data: out };
   }

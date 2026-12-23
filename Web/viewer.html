@@ -59,7 +59,7 @@
 
 <script src="engine.js"></script>
 <script>
-const { SR, synth, mixAt, rcFilter, midiToFreq } = RP2A03;
+const { SR, synth, mixAt, rcFilter, midiToFreq, rfft } = RP2A03;
 
 const TRACKS = [
   ["pulse1", "PULSE1", "#4ec9b0"],
@@ -69,38 +69,13 @@ const TRACKS = [
   ["dmc", "DMC", "#c586c0"],
 ];
 const WINDOWS = [2, 5, 10, 20, 50];
-
-// ---------------------------------------------------------------- FFT（频谱）
-function fft(re, im) {
-  const n = re.length;
-  for (let i = 1, j = 0; i < n; i++) {
-    let bit = n >> 1;
-    for (; j & bit; bit >>= 1) j ^= bit;
-    j ^= bit;
-    if (i < j) { [re[i], re[j]] = [re[j], re[i]]; [im[i], im[j]] = [im[j], im[i]]; }
-  }
-  for (let len = 2; len <= n; len <<= 1) {
-    const ang = -2 * Math.PI / len;
-    const wr = Math.cos(ang), wi = Math.sin(ang);
-    for (let i = 0; i < n; i += len) {
-      let cr = 1, ci = 0;
-      for (let k = 0; k < len / 2; k++) {
-        const ur = re[i + k], ui = im[i + k];
-        const vr = re[i + k + len / 2] * cr - im[i + k + len / 2] * ci;
-        const vi = re[i + k + len / 2] * ci + im[i + k + len / 2] * cr;
-        re[i + k] = ur + vr; im[i + k] = ui + vi;
-        re[i + k + len / 2] = ur - vr; im[i + k + len / 2] = ui - vi;
-        const nr = cr * wr - ci * wi;
-        ci = cr * wi + ci * wr; cr = nr;
-      }
-    }
-  }
-}
+const FFT_SIZE = 2048;
 
 // ---------------------------------------------------------------- 状态
 const state = {
   channels: null, key: null, windowMs: 10, inertia: true, user: null,
-  audioCtx: null, source: null, filters: null,
+  audioCtx: null, source: null, filters: null, layer: null,
+  buffer: null, re: null, im: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -119,33 +94,55 @@ function prepareCanvas(c, ratio) {
   return rect;
 }
 
-function drawStatic() {
-  const w = canvas.clientWidth, h = canvas.clientHeight;
-  ctx.fillStyle = "#141414"; ctx.fillRect(0, 0, w, h);
+function layout() {
+  const h = canvas.clientHeight;
   const lanes = TRACKS.length, spectrumRatio = 1.7, top = 26;
   const unit = (h - top) / (lanes + spectrumRatio);
-  const spectrumH = unit * spectrumRatio;
-  state.unit = unit; state.top = top; state.spectrumH = spectrumH;
+  state.unit = unit; state.top = top; state.spectrumH = unit * spectrumRatio;
+}
+
+// 网格、标签、分道底色都是静止的：画一次存到离屏画布，之后每帧只贴图
+function drawStatic(g) {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  const unit = state.unit, top = state.top, spectrumH = state.spectrumH;
+  const lanes = TRACKS.length;
+  g.fillStyle = "#141414"; g.fillRect(0, 0, w, h);
 
   TRACKS.forEach(([key, label, color], i) => {
     const y = top + i * unit;
-    ctx.fillStyle = i % 2 ? "#202020" : "#141414";
-    ctx.fillRect(0, y, w, unit);
-    ctx.strokeStyle = "#333"; ctx.beginPath();
-    ctx.moveTo(0, y + unit / 2); ctx.lineTo(w, y + unit / 2); ctx.stroke();
-    ctx.fillStyle = "#202020"; ctx.fillRect(4, y + 3, 66, 15);
-    ctx.fillStyle = color; ctx.font = "11px Courier, monospace";
-    ctx.fillText(label, 8, y + 15);
+    g.fillStyle = i % 2 ? "#202020" : "#141414";
+    g.fillRect(0, y, w, unit);
+    g.strokeStyle = "#333"; g.beginPath();
+    g.moveTo(0, y + unit / 2); g.lineTo(w, y + unit / 2); g.stroke();
+    g.fillStyle = "#202020"; g.fillRect(4, y + 3, 66, 15);
+    g.fillStyle = color; g.font = "11px Courier, monospace";
+    g.fillText(label, 8, y + 15);
     for (const q of [1, 2, 3]) {
-      ctx.strokeStyle = "#262626"; ctx.beginPath();
-      ctx.moveTo(w * q / 4, y); ctx.lineTo(w * q / 4, y + unit); ctx.stroke();
+      g.strokeStyle = "#262626"; g.beginPath();
+      g.moveTo(w * q / 4, y); g.lineTo(w * q / 4, y + unit); g.stroke();
     }
   });
 
   const sy = top + lanes * unit;
-  ctx.fillStyle = "#1e1e1e"; ctx.fillRect(0, sy, w, spectrumH);
-  ctx.fillStyle = "#9cdcfe"; ctx.font = "11px Courier, monospace";
-  ctx.fillText("MIX 频谱 · 当前时刻叠加 · 0–22.05kHz 线性", 8, sy + 15);
+  g.fillStyle = "#1e1e1e"; g.fillRect(0, sy, w, spectrumH);
+  g.fillStyle = "#9cdcfe"; g.font = "11px Courier, monospace";
+  g.fillText("MIX 频谱 · 当前时刻叠加 · 0–22.05kHz 线性", 8, sy + 15);
+}
+
+function drawLayer() {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  layout();
+  if (!state.layer || state.layer.width !== canvas.width
+      || state.layer.height !== canvas.height) {
+    const layer = document.createElement("canvas");
+    layer.width = canvas.width;
+    layer.height = canvas.height;
+    const g = layer.getContext("2d");
+    g.setTransform(canvas.width / w, 0, 0, canvas.height / h, 0, 0);
+    drawStatic(g);
+    state.layer = layer;
+  }
+  ctx.drawImage(state.layer, 0, 0, w, h);
 }
 
 function drawWave(key, color, index) {
@@ -192,18 +189,23 @@ function drawSpectrum() {
   const top = state.top + TRACKS.length * state.unit;
   const h = state.spectrumH;
   const innerTop = top + 22, bottom = top + h - 20;
-  const size = 2048;
+  const size = FFT_SIZE;
   const center = Math.floor(currentTime() * SR);
   const start = Math.max(0, center - size / 2);
 
-  const re = new Float32Array(size), im = new Float32Array(size);
+  if (!state.buffer) {
+    state.buffer = new Float64Array(size);
+    state.re = new Float64Array(size / 2 + 1);
+    state.im = new Float64Array(size / 2 + 1);
+  }
+  const buffer = state.buffer, re = state.re, im = state.im;
   for (let i = 0; i < size; i++) {
     const index = start + i;
     const v = index < ch.length ? mixAt(ch, index) : 0;
     const win = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (size - 1));
-    re[i] = v * win;
+    buffer[i] = v * win;
   }
-  fft(re, im);
+  rfft(buffer, re, im);
 
   const bins = size / 2;
   ctx.beginPath();
@@ -211,7 +213,7 @@ function drawSpectrum() {
   let peakBin = 1, peakDb = -999;
   const lowBin = Math.floor(60 / (SR / 2) * bins);
   for (let i = 0; i < bins; i++) {
-    const mag = Math.hypot(re[i], im[i]) / (size / 4);
+    const mag = Math.sqrt(re[i] * re[i] + im[i] * im[i]) / (size / 4);
     const db = 20 * Math.log10(mag + 1e-6);
     if (i > lowBin && db > peakDb) { peakDb = db; peakBin = i; }
     const x = i / bins * w;
@@ -246,7 +248,7 @@ function drawSpectrum() {
 function draw() {
   if (!state.channels) return;
   const w = canvas.clientWidth, h = canvas.clientHeight;
-  drawStatic();
+  drawLayer();
   TRACKS.forEach(([key, , color], i) => drawWave(key, color, i));
   drawSpectrum();
 
