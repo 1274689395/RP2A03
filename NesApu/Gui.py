@@ -267,10 +267,9 @@ class ApuViewer:
         spectrum_top = top
         self.canvas.create_rectangle(0, spectrum_top, width, height, fill="#1e1e1e",
                                      outline="", tags="static")
-        self.canvas.create_text(8, spectrum_top + 7, text="MIX 频谱（当前时刻叠加）",
+        self.canvas.create_text(8, spectrum_top + 7, text="MIX 频谱 · 当前时刻叠加 · 0–22.05kHz 线性",
                                 anchor="nw", fill="#9cdcfe", font=NUMBER_FONT, tags="static")
-        self.canvas.create_text(width - 6, height - 6, text="0 – 22.05 kHz 线性", anchor="se",
-                                fill="#555555", font=SMALL_FONT, tags="static")
+
 
         self.draw_progress_track()
         self.update_progress()
