@@ -16,6 +16,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 
 from .Gui import ApuViewer, prepare
+from .Mixer import write_wav
 from .Score import load_score, save_score
 from .Song import render_channels
 from .Theme import BACKGROUND, DIM, PANEL, TEXT
@@ -50,6 +51,8 @@ class App:
         self.root = root
         self.viewer = None
         self.current = None
+        self.title_text = "8bit 音乐"
+        self.duration_text = "0:00"
         self.busy = False
         self.queue = queue.Queue()
 
@@ -86,8 +89,10 @@ class App:
         self.listbox.pack(fill=tk.BOTH, expand=True, pady=6)
         self.listbox.bind("<<ListboxSelect>>", self.on_select)
 
-        self.import_button = self.make_button(left, "导入音频并转换…", self.import_audio)
+        self.import_button = self.make_button(left, "导入现代音乐并转换…", self.import_audio)
         self.import_button.pack(fill=tk.X, pady=(0, 6))
+        self.export_button = self.make_button(left, "导出 8bit 音乐…", self.export_audio)
+        self.export_button.pack(fill=tk.X, pady=(0, 6))
         self.open_button = self.make_button(left, "打开乐谱…", self.open_file)
         self.open_button.pack(fill=tk.X)
 
@@ -173,6 +178,7 @@ class App:
         self.listbox.config(state=state)
         self.open_button.config(state=state)
         self.import_button.config(state=state)
+        self.export_button.config(state=state)
         self.status.config(text=text)
         self.root.config(cursor="watch" if busy else "")
 
@@ -191,6 +197,8 @@ class App:
             self.current = path
             self.show(view)
             seconds = view["mix"].size / 44100
+            self.title_text = name
+            self.duration_text = f"{int(seconds) // 60}:{int(seconds) % 60:02d}"
             self.status.config(text=f"{name}\n{seconds:.0f} 秒")
             self.root.title(f"RP2A03 · {name}")
 
@@ -204,6 +212,71 @@ class App:
             self.viewer = ApuViewer(self.viewer_host, view)
         else:
             self.viewer.load(view)
+
+    # ---------- 导出 8bit 音乐 ----------
+    def export_audio(self):
+        """把当前这首合成好的曲子导成 wav，位置自己选，顺便决定要不要喇叭惯性"""
+        if self.busy or self.viewer is None:
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("导出 8bit 音乐")
+        win.configure(bg=BACKGROUND)
+        win.resizable(False, False)
+        win.transient(self.root)
+
+        family = "Microsoft YaHei" if os.name == "nt" else "PingFang SC"
+        border = tk.Frame(win, bg="#3a3a3a", padx=1, pady=1)     # 一圈细边，和主窗口区分开
+        border.pack(fill=tk.BOTH, expand=True)
+        frame = tk.Frame(border, bg=BACKGROUND, padx=20, pady=16)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(frame, text=self.title_text, bg=BACKGROUND, fg=TEXT,
+                 font=(family, 12, "bold")).pack(anchor="w")
+        tk.Label(frame, text=f"时长 {self.duration_text} · WAV 16bit 44.1kHz 单声道",
+                 bg=BACKGROUND, fg=DIM, font=(family, 9)).pack(anchor="w", pady=(2, 12))
+
+        inertia = tk.BooleanVar(value=self.viewer.inertia)
+        tk.Checkbutton(frame, text="加入喇叭惯性（模拟电视喇叭，和界面开关同一组滤波）",
+                       variable=inertia, bg=BACKGROUND, fg=TEXT, selectcolor="#141414",
+                       activebackground=BACKGROUND, activeforeground=TEXT,
+                       font=(family, 9), anchor="w").pack(anchor="w", pady=(0, 4))
+        tk.Label(frame, text="不勾选就是芯片的原始输出（直角方波，高频更亮）",
+                 bg=BACKGROUND, fg=DIM, font=(family, 8)).pack(anchor="w", pady=(0, 14))
+
+        row = tk.Frame(frame, bg=BACKGROUND)
+        row.pack(fill=tk.X)
+        self.make_button(row, "取消", win.destroy).pack(side=tk.RIGHT)
+        export = self.make_button(row, "选择位置并导出…", lambda: self.finish_export(win, inertia.get()))
+        export.pack(side=tk.RIGHT, padx=(0, 8))
+        export.config(width=16)
+
+        # 叠在主窗口中间
+        win.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - win.winfo_width()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - win.winfo_height()) // 3
+        win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+
+    def finish_export(self, win, with_inertia):
+        path = filedialog.asksaveasfilename(
+            parent=win, title="保存 8bit 音乐", defaultextension=".wav",
+            initialfile=f"{self.title_text}.wav", filetypes=[("WAV 音频", "*.wav")])
+        if not path:
+            return
+        win.destroy()
+
+        samples = self.viewer.mix_speaker if with_inertia else self.viewer.mix
+
+        def work(queue):
+            queue.put(("progress", "正在导出 wav…"))
+            write_wav(path, samples)
+            return path
+
+        def done(saved):
+            tag = "含喇叭惯性" if with_inertia else "芯片原始输出"
+            self.status.config(text=f"已导出（{tag}）：\n{os.path.basename(saved)}\n{saved}")
+
+        self.run_job("正在导出…", work, done)
 
     # ---------- 导入音频，一键转换 ----------
     def import_audio(self):
@@ -236,6 +309,9 @@ class App:
             self.current = target
             self.reload_library(select=os.path.basename(target))
             self.show(view)
+            self.title_text = name
+            seconds = view["mix"].size / 44100
+            self.duration_text = f"{int(seconds) // 60}:{int(seconds) % 60:02d}"
             self.status.config(text=f"{name}\n{stats}\n已保存到 Scores 文件夹")
             self.root.title(f"RP2A03 · {name}")
 
