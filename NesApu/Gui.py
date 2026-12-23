@@ -321,11 +321,16 @@ class ApuViewer:
         gain = unit / 2 - 4
 
         available = width - left_pad
-        if len(values) <= available * 1.6:          # 点够少：直接连采样点，形状最真
-            xs = left_pad + np.arange(len(values)) * (available / max(count - 1, 1))
-            points = np.empty(len(values) * 2)
-            points[0::2] = xs
-            points[1::2] = middle - values * gain
+        if len(values) <= available:                # 每个采样点至少占一个像素：画成阶梯
+            # 采样保持（零阶保持）：先横着走一格，再竖直跳到下一个值，
+            # 这样方波的边是垂直的，不会被直线连接抹成斜坡
+            ys = middle - values * gain
+            edges = left_pad + np.arange(len(values) + 1) * (available / len(values))
+            points = np.empty(len(values) * 4)
+            points[0::4] = edges[:-1]
+            points[1::4] = ys
+            points[2::4] = edges[1:]
+            points[3::4] = ys
         else:                                       # 点太多：每列取上下界，画成竖线
             columns = max(int(available), 8)
             starts = (np.arange(columns) * len(values)) // columns
