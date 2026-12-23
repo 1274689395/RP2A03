@@ -293,9 +293,11 @@ python -m NesApu gui Scores/LifeFlow.json      # 界面里看波形
 |---|---|---|
 | `MarioOverworld.json` / `.wav` | 超级马里奥 · 地上 BGM | 按公开简谱逐音录入 |
 | `MarioUnderground.json` / `.wav` | 超级马里奥 · 地下 BGM | 按公开简谱逐音录入 |
-| `DoubleDragonStyle.json` / `.wav` | 双截龙风格 | 风格复刻练习（未找到可靠简谱） |
-| `NinjaGaidenStyle.json` / `.wav` | 忍者龙剑传风格 | 风格复刻练习（未找到可靠简谱） |
-| `CodeNameViperStyle.json` / `.wav` | 人间兵器风格 | 风格复刻练习（未找到可靠简谱） |
+| `DoubleDragonStyle.json` / `.wav` | 双截龙风格练习 | **不是原曲**。原曲：FC《双截龙》Mission 1「City Slums」 |
+| `NinjaGaidenStyle.json` / `.wav` | 忍者龙剑传风格练习 | **不是原曲**。原曲：FC《忍者龙剑传》1-1「The Dragon Ninja」 |
+| `CodeNameViperStyle.json` / `.wav` | 人间兵器风格练习 | **不是原曲**。原曲：FC《人间兵器》第一关 BGM |
+
+标「风格练习」的三首是仿作，只借鉴原作手法，不改用原曲名——网上找不到可靠简谱，就不冒充原曲。
 
 - `.json` 是乐谱：五条轨道 + `[(音高, 拍数), ...]`，可以直接改音、改节奏
 - `.wav` 是波形：16bit 单声道 44.1kHz，就是这首曲子的波形数据

@@ -139,7 +139,7 @@ def double_dragon_style():
                      (midi(root), .5), (midi(root) + 7, .5)]
     total = sum(b for _, b in melody)
     kicks, noise = drums(total, kick=1.0, snare=2.0, hat=0.5)
-    return "双截龙风格 BGM（复刻练习）", 148, {
+    return "双截龙风格练习（非原曲 · 原曲 Mission 1「City Slums」）", 148, {
         "pulse1": melody, "pulse2": [], "triangle": bass, "noise": noise, "dmc": kicks,
     }
 
@@ -157,7 +157,7 @@ def ninja_gaiden_style():
             bass += [(midi(root), .25)] * 8
     total = sum(b for _, b in melody)
     kicks, noise = drums(total, kick=1.0, snare=1.0, hat=0.25)
-    return "忍者龙剑传风格 BGM（复刻练习）", 168, {
+    return "忍者龙剑传风格练习（非原曲 · 原曲 1-1「The Dragon Ninja」）", 168, {
         "pulse1": melody, "pulse2": [], "triangle": bass, "noise": noise, "dmc": kicks,
     }
 
@@ -177,7 +177,7 @@ def code_name_viper_style():
             bass += [(midi(root), 1.0), (midi(root) + 7, .5), (midi(root) + 12, .5)]
     total = sum(b for _, b in melody)
     kicks, noise = drums(total, kick=2.0, snare=1.0, hat=0.5)
-    return "人间兵器风格 BGM（复刻练习）", 132, {
+    return "人间兵器风格练习（非原曲 · 原曲第一关 BGM）", 132, {
         "pulse1": melody, "pulse2": [], "triangle": bass, "noise": noise, "dmc": kicks,
     }
 
