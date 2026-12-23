@@ -128,6 +128,21 @@ Linux / macOS 用 `./Build.sh`，产物是 `dist/RP2A03`。
 
 现成的两个：`Scores/Chiptune.html`（884KB）和 `Scores/LifeFlow.html`（9MB，内嵌了完整音频）。
 
+## 在线查看器（不用装软件）
+
+`Web/viewer.html` 是波形查看器的网页版：浏览器里用同一套算法现场合成五条通道，
+时间窗、惯性开关、频谱、进度条、播放全都和桌面版一致。
+
+    python Tools/BuildWebViewer.py      # 生成 Web/data（每首一份乐谱 + 一份 mp3）
+    cd Web && python -m http.server     # 本地打开 http://localhost:8000/viewer.html
+
+线上地址：https://37rc3bi3gys9l1249af.traesite.cn/viewer.html
+
+波形不预存：一首三分钟的曲子五条通道的 PCM 有 70MB，而乐谱只有几十 KB，
+浏览器按 `Web/engine.js`（和 `Channels.py` 同一套算法）现场合成，刷新时只算可见窗口。
+`node` 下可以核对两边是否一致：Demo 曲 108 万采样里，三角波/噪声/DMC 完全相同，
+方波只有 0.02% 的采样差 1（浮点取整）。
+
 ## 界面操作
 
 桌面版和网页版的操作一样：

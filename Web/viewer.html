@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RP2A03 在线波形查看器</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: #141414; color: #d8d8d8;
+       font: 13px/1.5 "Microsoft YaHei", "PingFang SC", Helvetica, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+           background: #1a1a1a; padding: 7px 10px; border-bottom: 1px solid #252525; }
+  select, button { background: #2b2b2b; color: #ddd; border: 0; border-radius: 3px;
+           padding: 5px 9px; font: inherit; cursor: pointer; }
+  button:hover { background: #3a3a3a; }
+  button.on { background: #4ec9b0; color: #101010; }
+  button:disabled { opacity: .4; cursor: default; }
+  .sep { width: 1px; height: 18px; background: #333; }
+  .grow { flex: 1; }
+  .readout { font-family: Courier, monospace; font-size: 12px; color: #9a9a9a; }
+  .readout b { color: #ffd866; font-size: 14px; font-weight: normal; }
+  #progress-wrap { position: relative; height: 30px; padding: 0 10px; cursor: pointer; }
+  #progress { width: 100%; height: 30px; display: block; }
+  #stage { position: relative; flex: 1; padding: 0 10px 8px; min-height: 0; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #overlay { position: absolute; inset: 0; display: none; place-items: center;
+             background: rgba(10,10,10,.82); font-size: 14px; color: #4ec9b0; }
+  #overlay.show { display: grid; }
+  .note { color: #6f6f6f; font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <select id="song"></select>
+  <button id="play">▶ 播放</button>
+  <button id="stop">■</button>
+  <div class="sep"></div>
+  <span class="note">时间窗</span>
+  <span id="zooms"></span>
+  <button id="inertia" class="on">惯性 开</button>
+  <div class="grow"></div>
+  <span class="readout" id="pitch">--</span>
+</header>
+
+<div id="progress-wrap"><canvas id="progress"></canvas></div>
+
+<div id="stage">
+  <canvas id="scope"></canvas>
+  <div id="overlay"><div>正在合成波形…<span id="ov-pct">0%</span></div></div>
+</div>
+
+<audio id="audio" preload="auto"></audio>
+
+<script src="engine.js"></script>
+<script>
+const { SR, synth, mixAt, rcFilter, midiToFreq } = RP2A03;
+
+const TRACKS = [
+  ["pulse1", "PULSE1", "#4ec9b0"],
+  ["pulse2", "PULSE2", "#6ba7e8"],
+  ["triangle", "TRIANGLE", "#d7ba7d"],
+  ["noise", "NOISE", "#e07b5f"],
+  ["dmc", "DMC", "#c586c0"],
+];
+const WINDOWS = [2, 5, 10, 20, 50];
+
+// ---------------------------------------------------------------- FFT（频谱）
+function fft(re, im) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { [re[i], re[j]] = [re[j], re[i]]; [im[i], im[j]] = [im[j], im[i]]; }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = -2 * Math.PI / len;
+    const wr = Math.cos(ang), wi = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let cr = 1, ci = 0;
+      for (let k = 0; k < len / 2; k++) {
+        const ur = re[i + k], ui = im[i + k];
+        const vr = re[i + k + len / 2] * cr - im[i + k + len / 2] * ci;
+        const vi = re[i + k + len / 2] * ci + im[i + k + len / 2] * cr;
+        re[i + k] = ur + vr; im[i + k] = ui + vi;
+        re[i + k + len / 2] = ur - vr; im[i + k + len / 2] = ui - vi;
+        const nr = cr * wr - ci * wi;
+        ci = cr * wi + ci * wr; cr = nr;
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------- 状态
+const state = {
+  channels: null, key: null, windowMs: 10, inertia: true,
+  audioCtx: null, source: null, filters: null,
+};
+
+const $ = (id) => document.getElementById(id);
+const audio = $("audio");
+const canvas = $("scope");
+const ctx = canvas.getContext("2d");
+const pcanvas = $("progress");
+const pctx = pcanvas.getContext("2d");
+
+// ---------------------------------------------------------------- 数据处理
+function prepareCanvas(c, ratio) {
+  const rect = c.getBoundingClientRect();
+  c.width = Math.max(1, Math.floor(rect.width * ratio));
+  c.height = Math.max(1, Math.floor(rect.height * ratio));
+  c.getContext("2d").setTransform(ratio, 0, 0, ratio, 0, 0);
+  return rect;
+}
+
+function drawStatic() {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  ctx.fillStyle = "#141414"; ctx.fillRect(0, 0, w, h);
+  const lanes = TRACKS.length, spectrumRatio = 1.7, top = 26;
+  const unit = (h - top) / (lanes + spectrumRatio);
+  const spectrumH = unit * spectrumRatio;
+  state.unit = unit; state.top = top; state.spectrumH = spectrumH;
+
+  TRACKS.forEach(([key, label, color], i) => {
+    const y = top + i * unit;
+    ctx.fillStyle = i % 2 ? "#202020" : "#141414";
+    ctx.fillRect(0, y, w, unit);
+    ctx.strokeStyle = "#333"; ctx.beginPath();
+    ctx.moveTo(0, y + unit / 2); ctx.lineTo(w, y + unit / 2); ctx.stroke();
+    ctx.fillStyle = "#202020"; ctx.fillRect(4, y + 3, 66, 15);
+    ctx.fillStyle = color; ctx.font = "11px Courier, monospace";
+    ctx.fillText(label, 8, y + 15);
+    for (const q of [1, 2, 3]) {
+      ctx.strokeStyle = "#262626"; ctx.beginPath();
+      ctx.moveTo(w * q / 4, y); ctx.lineTo(w * q / 4, y + unit); ctx.stroke();
+    }
+  });
+
+  const sy = top + lanes * unit;
+  ctx.fillStyle = "#1e1e1e"; ctx.fillRect(0, sy, w, spectrumH);
+  ctx.fillStyle = "#9cdcfe"; ctx.font = "11px Courier, monospace";
+  ctx.fillText("MIX 频谱 · 当前时刻叠加 · 0–22.05kHz 线性", 8, sy + 15);
+}
+
+function drawWave(key, color, index) {
+  const ch = state.channels;
+  if (!ch) return;
+  const data = ch[key];
+  const w = canvas.clientWidth;
+  const unit = state.unit;
+  const top = state.top + index * unit;
+  const middle = top + unit / 2, gain = unit / 2 - 4;
+  const count = Math.max(32, Math.floor(state.windowMs / 1000 * SR));
+  const center = Math.floor(currentTime() * SR);
+  let start = Math.max(0, center - (count >> 1));
+  start = Math.min(start, Math.max(ch.length - count, 0));
+
+  let values;
+  if (state.inertia) values = rcFilter(data, start, count, 1024);
+  else values = data.subarray(start, start + count);
+
+  const peak = state.peaks[key] || 1;
+  if (!state.inertia && values.length <= w) {
+    ctx.beginPath();
+    for (let i = 0; i < values.length; i++) {
+      const x = i / values.length * w;
+      const y = middle - (values[i] / peak) * gain;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.lineTo(w, middle - (values[values.length - 1] / peak) * gain);
+  } else {
+    ctx.beginPath();
+    for (let i = 0; i < values.length; i++) {
+      const x = i / values.length * w;
+      const y = middle - (values[i] / peak) * gain;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+  }
+  ctx.strokeStyle = color; ctx.lineWidth = 1; ctx.stroke();
+}
+
+function drawSpectrum() {
+  const ch = state.channels;
+  if (!ch) return;
+  const w = canvas.clientWidth;
+  const top = state.top + TRACKS.length * state.unit;
+  const h = state.spectrumH;
+  const innerTop = top + 22, bottom = top + h - 20;
+  const size = 2048;
+  const center = Math.floor(currentTime() * SR);
+  const start = Math.max(0, center - size / 2);
+
+  const re = new Float32Array(size), im = new Float32Array(size);
+  for (let i = 0; i < size; i++) {
+    const index = start + i;
+    const v = index < ch.length ? mixAt(ch, index) : 0;
+    const win = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (size - 1));
+    re[i] = v * win;
+  }
+  fft(re, im);
+
+  const bins = size / 2;
+  ctx.beginPath();
+  ctx.moveTo(0, bottom);
+  let peakBin = 1, peakDb = -999;
+  const lowBin = Math.floor(60 / (SR / 2) * bins);
+  for (let i = 0; i < bins; i++) {
+    const mag = Math.hypot(re[i], im[i]) / (size / 4);
+    const db = 20 * Math.log10(mag + 1e-6);
+    if (i > lowBin && db > peakDb) { peakDb = db; peakBin = i; }
+    const x = i / bins * w;
+    const y = bottom - Math.max(0, Math.min(1, (db + 78) / 78)) * (bottom - innerTop);
+    ctx.lineTo(x, y);
+  }
+  ctx.lineTo(w, bottom);
+  ctx.closePath();
+  ctx.fillStyle = "#12383c"; ctx.fill();
+  ctx.strokeStyle = "#9cdcfe"; ctx.lineWidth = 1; ctx.stroke();
+
+  for (const f of [5000, 10000, 15000, 20000]) {
+    const x = f / (SR / 2) * w;
+    ctx.strokeStyle = "#2c2c2c"; ctx.beginPath();
+    ctx.moveTo(x, innerTop); ctx.lineTo(x, bottom); ctx.stroke();
+    ctx.fillStyle = "#555"; ctx.font = "10px Helvetica";
+    ctx.fillText((f / 1000) + "k", x + 3, bottom + 12);
+  }
+  ctx.fillStyle = "#555"; ctx.fillText("-78 dB", 6, bottom + 12);
+
+  if (peakDb > -66) {
+    const freq = peakBin * (SR / 2) / bins;
+    const x = freq / (SR / 2) * w;
+    ctx.strokeStyle = "#ffd866"; ctx.setLineDash([2, 3]);
+    ctx.beginPath(); ctx.moveTo(x, innerTop); ctx.lineTo(x, bottom); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#ffd866";
+    ctx.fillText("主频 " + (freq / 1000).toFixed(2) + " kHz", w - 96, top + 15);
+  }
+}
+
+function draw() {
+  if (!state.channels) return;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  drawStatic();
+  TRACKS.forEach(([key, , color], i) => drawWave(key, color, i));
+  drawSpectrum();
+
+  // 播放头
+  const count = Math.max(32, Math.floor(state.windowMs / 1000 * SR));
+  const center = Math.floor(currentTime() * SR);
+  let start = Math.max(0, center - (count >> 1));
+  start = Math.min(start, Math.max(state.channels.length - count, 0));
+  const x = (center - start) / count * w;
+  ctx.strokeStyle = "#ffd866"; ctx.beginPath();
+  ctx.moveTo(x, state.top); ctx.lineTo(x, state.top + TRACKS.length * state.unit); ctx.stroke();
+
+  // 视窗文字
+  const begin = start / SR;
+  ctx.fillStyle = "#7a7a7a"; ctx.font = "10px Helvetica";
+  const label = `视窗 ${state.windowMs} ms　${begin.toFixed(3)}s → ${(begin + count / SR).toFixed(3)}s`;
+  ctx.fillText(label, w / 2 - ctx.measureText(label).width / 2, 14);
+
+  drawProgress();
+}
+
+function drawProgress() {
+  const w = pcanvas.clientWidth, h = 30;
+  pctx.clearRect(0, 0, w, h);
+  pctx.strokeStyle = "#3a3a3a"; pctx.lineWidth = 3;
+  pctx.beginPath(); pctx.moveTo(0, 18); pctx.lineTo(w, 18); pctx.stroke();
+  const dur = audio.duration || 0;
+  const x = dur ? currentTime() / dur * w : 0;
+  pctx.strokeStyle = "#4ec9b0";
+  pctx.beginPath(); pctx.moveTo(0, 18); pctx.lineTo(x, 18); pctx.stroke();
+  pctx.fillStyle = "#ffd866";
+  pctx.beginPath(); pctx.arc(x, 18, 4, 0, Math.PI * 2); pctx.fill();
+  pctx.fillStyle = "#555"; pctx.font = "10px Helvetica";
+  for (let i = 0; i <= 4; i++) {
+    const tx = w * i / 4;
+    const seconds = dur * i / 4;
+    const text = `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
+    pctx.fillText(text, Math.min(Math.max(tx, 2), w - 24), 8);
+  }
+  pctx.fillStyle = "#8a8a8a";
+  const now = `${Math.floor(x / w * dur / 60) || 0}:${String(Math.floor((x / w * dur) % 60) || 0).padStart(2, "0")}`;
+  pctx.fillText(now, w - 34, 28);
+}
+
+function currentTime() { return audio.currentTime || 0; }
+
+// ---------------------------------------------------------------- 音高读数
+function updatePitch() {
+  const ch = state.channels;
+  if (!ch) return;
+  const center = Math.floor(currentTime() * SR);
+  const size = 2048, start = Math.max(0, center - size / 2);
+  const buf = new Float32Array(size);
+  let energy = 0;
+  for (let i = 0; i < size; i++) {
+    const v = start + i < ch.length ? mixAt(ch, start + i) : 0;
+    buf[i] = v; energy += v * v;
+  }
+  const rms = Math.sqrt(energy / size);
+  if (rms < 0.002) { $("pitch").textContent = "--"; return; }
+
+  let best = 0, bestLag = 0;
+  const minLag = Math.floor(SR / 1200), maxLag = Math.min(Math.floor(SR / 60), size >> 1);
+  for (let lag = minLag; lag <= maxLag; lag++) {
+    let sum = 0;
+    for (let i = 0; i < size - lag; i++) sum += buf[i] * buf[i + lag];
+    if (sum > best) { best = sum; bestLag = lag; }
+  }
+  if (!bestLag) { $("pitch").textContent = "--"; return; }
+  const freq = SR / bestLag;
+  const note = Math.round(12 * Math.log2(freq / 440) + 69);
+  const names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+  const cents = Math.round(1200 * Math.log2(freq / midiToFreq(note)));
+  $("pitch").innerHTML = `<b>${names[note % 12]}${Math.floor(note / 12) - 1}</b> `
+    + `${freq.toFixed(1)} Hz  ${cents >= 0 ? "+" : ""}${cents}¢`;
+}
+
+// ---------------------------------------------------------------- 加载曲目
+let manifest = [];
+
+async function loadSong(key) {
+  const meta = manifest.find((m) => m.key === key);
+  if (!meta) return;
+  $("overlay").classList.add("show");
+  $("ov-pct").textContent = "10%";
+  audio.src = "data/" + key + ".mp3";
+  audio.load();
+
+  const score = await (await fetch("data/" + key + ".json")).json();
+  await new Promise((r) => setTimeout(r, 30));       // 让遮罩先画出来
+  $("ov-pct").textContent = meta.seconds > 60 ? "40%（长曲目要几秒）" : "40%";
+  await new Promise((r) => setTimeout(r, 10));
+
+  const channels = synth(score.song, score.bpm);     // 同步合成，会占用一小会儿主线程
+  channels.name = score.name;
+  channels.bpm = score.bpm;
+  const peaks = {};
+  for (const [track] of TRACKS) {
+    let peak = 1;
+    const data = channels[track];
+    for (let i = 0; i < data.length; i += 7) peak = Math.max(peak, Math.abs(data[i]));
+    peaks[track] = peak;
+  }
+  state.channels = channels;
+  state.peaks = peaks;
+  state.key = key;
+  $("ov-pct").textContent = "100%";
+  $("overlay").classList.remove("show");
+  draw();
+}
+
+// ---------------------------------------------------------------- 播放
+function setupAudioGraph() {
+  if (state.audioCtx) return;
+  state.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  const source = state.audioCtx.createMediaElementSource(audio);
+  const f1 = state.audioCtx.createBiquadFilter();
+  const f2 = state.audioCtx.createBiquadFilter();
+  for (const f of [f1, f2]) { f.type = "lowpass"; f.frequency.value = 5000; f.Q.value = 0.5; }
+  f1.connect(f2);
+  state.source = source; state.filters = [f1, f2];
+  routeAudio();
+}
+
+function routeAudio() {
+  if (!state.source) return;
+  try { state.source.disconnect(); state.filters[1].disconnect(); } catch (e) {}
+  if (state.inertia) {
+    state.source.connect(state.filters[0]);
+    state.filters[1].connect(state.audioCtx.destination);
+  } else {
+    state.source.connect(state.audioCtx.destination);
+  }
+}
+
+$("play").onclick = () => {
+  setupAudioGraph();
+  if (state.audioCtx.state === "suspended") state.audioCtx.resume();
+  if (audio.paused) { audio.play(); $("play").textContent = "❚❚ 暂停"; }
+  else { audio.pause(); $("play").textContent = "▶ 播放"; }
+};
+$("stop").onclick = () => { audio.pause(); audio.currentTime = 0; $("play").textContent = "▶ 播放"; draw(); };
+$("inertia").onclick = () => {
+  state.inertia = !state.inertia;
+  $("inertia").textContent = state.inertia ? "惯性 开" : "惯性 关";
+  $("inertia").classList.toggle("on", state.inertia);
+  routeAudio();
+  draw();
+};
+
+let dragging = false;
+function seekFromEvent(event) {
+  const rect = pcanvas.getBoundingClientRect();
+  const ratio = Math.min(Math.max((event.clientX - rect.left) / rect.width, 0), 1);
+  if (isFinite(audio.duration)) audio.currentTime = ratio * audio.duration;
+  draw();
+}
+pcanvas.addEventListener("pointerdown", (e) => { dragging = true; seekFromEvent(e); });
+pcanvas.addEventListener("pointermove", (e) => { if (dragging) seekFromEvent(e); });
+window.addEventListener("pointerup", () => { dragging = false; });
+
+// ---------------------------------------------------------------- 启动
+function buildUI() {
+  const select = $("song");
+  for (const item of manifest) {
+    const option = document.createElement("option");
+    option.value = item.key;
+    option.textContent = `${item.name}　${Math.round(item.seconds)}s`;
+    select.appendChild(option);
+  }
+  select.onchange = () => loadSong(select.value);
+
+  const zooms = $("zooms");
+  for (const ms of WINDOWS) {
+    const button = document.createElement("button");
+    button.textContent = ms + "ms";
+    button.className = ms === state.windowMs ? "on" : "";
+    button.onclick = () => {
+      state.windowMs = ms;
+      [...zooms.children].forEach((b) => b.classList.toggle("on", b.textContent === ms + "ms"));
+      draw();
+    };
+    zooms.appendChild(button);
+  }
+}
+
+function resize() {
+  const ratio = window.devicePixelRatio || 1;
+  prepareCanvas(canvas, ratio);
+  prepareCanvas(pcanvas, ratio);
+  if (state.channels) draw();
+}
+
+audio.addEventListener("timeupdate", () => { if (!dragging) draw(); });
+audio.addEventListener("ended", () => { $("play").textContent = "▶ 播放"; });
+window.addEventListener("resize", resize);
+
+window.addEventListener("error", (event) => {
+  const box = $("overlay");
+  box.classList.add("show");
+  box.textContent = "出错了：" + event.message;
+});
+
+(async function main() {
+  manifest = await (await fetch("data/manifest.json")).json();
+  buildUI();
+  resize();
+  if (manifest.length) {
+    $("song").value = manifest[0].key;
+    await loadSong(manifest[0].key);
+  }
+  setInterval(() => { if (!audio.paused) updatePitch(); }, 200);
+})();
+</script>
+</body>
+</html>
