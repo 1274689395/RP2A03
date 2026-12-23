@@ -38,11 +38,33 @@ WINDOW_CHOICES = (2, 5, 10, 20, 50)   # 可选的时间窗，单位毫秒
 DEFAULT_WINDOW_MS = 10
 SPECTRUM_SIZE = 2048                  # 频谱的 FFT 点数（46 毫秒）
 DB_FLOOR = -78.0                      # 频谱纵轴下限，dB
+SPEAKER_CUTOFF = 5000.0               # “喇叭惯性”的时间常数对应频率（Hz）
+SPEAKER_TAPS = 96                     # 指数响应的截断长度（约 8 个时间常数）
+SPEAKER_PAD = 1024                    # 画之前多取一段做预热，避免窗口开头有滤波启动误差
 LANE_TOP_PAD = 26                     # 画布顶部留给“视窗”提示文字
 
 
 def format_time(seconds):
     return f"{int(seconds) // 60}:{int(seconds) % 60:02d}.{int(seconds * 10) % 10}"
+
+
+def speaker_kernel(cutoff=SPEAKER_CUTOFF, taps=SPEAKER_TAPS, poles=2):
+    """模拟喇叭惯性的因果低通核：两级 RC 串联的指数响应，直流增益归一化到 1
+
+    为什么不用线性相位（窗函数 sinc）：那种滤波器会在边沿“之前”就开始振铃
+    （Gibbs 预振铃），画出来像被抹成了正弦，而且物理上不存在——
+    纸盆不可能在电压还没跳变时就先动。RC 响应是因果的，边沿之后指数逼近新值，
+    和示波器上看到的真实喇叭输出一致。
+    """
+    alpha = 1 - np.exp(-2 * np.pi * cutoff / SAMPLE_RATE)   # 一阶 RC 的系数
+    n = np.arange(taps)
+    kernel = alpha * (1 - alpha) ** n
+    for _ in range(poles - 1):
+        kernel = np.convolve(kernel, kernel)
+    return (kernel / kernel.sum()).astype(np.float32)
+
+
+SPEAKER_KERNEL = speaker_kernel()
 
 
 def prepare(channels):
@@ -110,6 +132,7 @@ class ApuViewer:
         self.player = None
 
         self.window_ms = DEFAULT_WINDOW_MS
+        self.inertia = True            # 波形是否带喇叭惯性（只影响显示，不改音频）
         self.mix = np.zeros(0, dtype=np.float32)
         self.tracks = {}
         self.duration = 1.0
@@ -169,6 +192,14 @@ class ApuViewer:
             self.zoom_buttons[ms] = button
         self.paint_zoom_buttons()
 
+        tk.Frame(bar, bg=GRID, width=1, height=18).pack(side=tk.LEFT, padx=10)
+        self.inertia_button = tk.Button(bar, text="", width=7, relief=tk.FLAT, font=SMALL_FONT,
+                                        command=self.toggle_inertia, bg="#2b2b2b", fg="#9a9a9a",
+                                        activebackground="#3a3a3a", activeforeground="#fff",
+                                        borderwidth=0)
+        self.inertia_button.pack(side=tk.LEFT)
+        self.paint_inertia_button()
+
     def build_progress(self):
         """进度条单独一行，横贯整个窗口"""
         row = tk.Frame(self.root, bg=BACKGROUND, padx=10, pady=4)
@@ -201,6 +232,16 @@ class ApuViewer:
             active = (ms == self.window_ms)
             button.config(bg="#4ec9b0" if active else "#2b2b2b",
                           fg="#101010" if active else "#9a9a9a")
+
+    def paint_inertia_button(self):
+        self.inertia_button.config(text="惯性 开" if self.inertia else "惯性 关",
+                                   bg="#4ec9b0" if self.inertia else "#2b2b2b",
+                                   fg="#101010" if self.inertia else "#9a9a9a")
+
+    def toggle_inertia(self):
+        self.inertia = not self.inertia
+        self.paint_inertia_button()
+        self.update_dynamic()
 
     def set_window(self, ms):
         self.window_ms = ms
@@ -316,14 +357,20 @@ class ApuViewer:
         segment = data[start:start + count]
         if len(segment) < 2:
             return
+        if self.inertia:                    # 模拟喇叭惯性：先把窗口连同预热带一起低通
+            pad = min(SPEAKER_PAD, start)
+            chunk = data[start - pad:start + len(segment)].astype(np.float32)
+            # 因果卷积：y[n] 只跟 n 及之前的采样有关，所以用 full 再按原索引切片，
+            # 不能用 mode="same"（那个会把核居中，等于提前用到了未来的采样）
+            smoothed = np.convolve(chunk, SPEAKER_KERNEL)
+            segment = smoothed[pad:pad + len(segment)]
         values = segment.astype(np.float32) / 32000.0
         middle = top + unit / 2
         gain = unit / 2 - 4
 
         available = width - left_pad
-        if len(values) <= available:                # 每个采样点至少占一个像素：画成阶梯
-            # 采样保持（零阶保持）：先横着走一格，再竖直跳到下一个值，
-            # 这样方波的边是垂直的，不会被直线连接抹成斜坡
+        if len(values) <= available and not self.inertia:
+            # 理想 DAC：零阶保持的阶梯，先横着走一格，再竖直跳到下一个值
             ys = middle - values * gain
             edges = left_pad + np.arange(len(values) + 1) * (available / len(values))
             points = np.empty(len(values) * 4)
@@ -331,6 +378,12 @@ class ApuViewer:
             points[1::4] = ys
             points[2::4] = edges[1:]
             points[3::4] = ys
+        elif len(values) <= available:
+            # 有惯性：输出级/纸盆把阶梯抹成了连续曲线，直接连采样点
+            xs = left_pad + np.arange(len(values)) * (available / max(len(values) - 1, 1))
+            points = np.empty(len(values) * 2)
+            points[0::2] = xs
+            points[1::2] = middle - values * gain
         else:                                       # 点太多：每列取上下界，画成竖线
             columns = max(int(available), 8)
             starts = (np.arange(columns) * len(values)) // columns
