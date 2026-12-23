@@ -11,6 +11,9 @@
     python -m NesApu web Scores/Demo.json --seconds=60   只导出前 60 秒
     python -m NesApu gui 140                    最后跟一个数字可以指定 BPM
     python -m NesApu convert 生命流.mp3          把音频扒成乐谱（见 Tools/AudioToScore.py）
+
+导出 wav 时加 --speaker 可以套上电视喇叭的惯性（和界面里的「惯性」开关同一组滤波）：
+    python -m NesApu Scores/Demo.json --speaker
 """
 
 import os
@@ -76,7 +79,11 @@ def main():
         print(f"{path} 已生成，用浏览器打开即可")
     else:
         path = base + ".wav"
-        write_wav(path, channels["mix"])
+        samples = channels["mix"]
+        if "--speaker" in args:                      # 套上电视喇叭/输出级的惯性
+            from .Mixer import speaker_filter
+            samples = speaker_filter(samples)
+        write_wav(path, samples)
         seconds = len(channels["mix"]) / SAMPLE_RATE
         print(f"{path} 已生成：{seconds:.1f} 秒，{SAMPLE_RATE}Hz 单声道")
 

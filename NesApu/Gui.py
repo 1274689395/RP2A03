@@ -25,7 +25,7 @@ import tkinter as tk
 import numpy as np
 
 from .Channels import SAMPLE_RATE
-from .Mixer import write_wav
+from .Mixer import SPEAKER_KERNEL, speaker_filter, write_wav
 from .Pitch import detect_pitch, freq_to_note
 from .Theme import BACKGROUND, CURSOR, DIM, GRID, LANES, PANEL
 
@@ -38,8 +38,6 @@ WINDOW_CHOICES = (2, 5, 10, 20, 50)   # 可选的时间窗，单位毫秒
 DEFAULT_WINDOW_MS = 10
 SPECTRUM_SIZE = 2048                  # 频谱的 FFT 点数（46 毫秒）
 DB_FLOOR = -78.0                      # 频谱纵轴下限，dB
-SPEAKER_CUTOFF = 5000.0               # “喇叭惯性”的时间常数对应频率（Hz）
-SPEAKER_TAPS = 96                     # 指数响应的截断长度（约 8 个时间常数）
 SPEAKER_PAD = 1024                    # 画之前多取一段做预热，避免窗口开头有滤波启动误差
 LANE_TOP_PAD = 26                     # 画布顶部留给“视窗”提示文字
 
@@ -48,23 +46,7 @@ def format_time(seconds):
     return f"{int(seconds) // 60}:{int(seconds) % 60:02d}.{int(seconds * 10) % 10}"
 
 
-def speaker_kernel(cutoff=SPEAKER_CUTOFF, taps=SPEAKER_TAPS, poles=2):
-    """模拟喇叭惯性的因果低通核：两级 RC 串联的指数响应，直流增益归一化到 1
 
-    为什么不用线性相位（窗函数 sinc）：那种滤波器会在边沿“之前”就开始振铃
-    （Gibbs 预振铃），画出来像被抹成了正弦，而且物理上不存在——
-    纸盆不可能在电压还没跳变时就先动。RC 响应是因果的，边沿之后指数逼近新值，
-    和示波器上看到的真实喇叭输出一致。
-    """
-    alpha = 1 - np.exp(-2 * np.pi * cutoff / SAMPLE_RATE)   # 一阶 RC 的系数
-    n = np.arange(taps)
-    kernel = alpha * (1 - alpha) ** n
-    for _ in range(poles - 1):
-        kernel = np.convolve(kernel, kernel)
-    return (kernel / kernel.sum()).astype(np.float32)
-
-
-SPEAKER_KERNEL = speaker_kernel()
 
 
 def prepare(channels):
@@ -82,7 +64,8 @@ def prepare(channels):
         tracks[name] = (np.round(buf / peak * 32000.0).astype(np.int16), peak)
 
     mix = np.asarray(channels["mix"], dtype=np.float32)
-    return {"mix": mix, "tracks": tracks, "duration": len(mix) / SAMPLE_RATE}
+    return {"mix": mix, "mix_speaker": speaker_filter(mix), "tracks": tracks,
+            "duration": len(mix) / SAMPLE_RATE}
 
 
 # ---------- 系统播放器 ----------
@@ -134,6 +117,7 @@ class ApuViewer:
         self.window_ms = DEFAULT_WINDOW_MS
         self.inertia = True            # 波形是否带喇叭惯性（只影响显示，不改音频）
         self.mix = np.zeros(0, dtype=np.float32)
+        self.mix_speaker = None
         self.tracks = {}
         self.duration = 1.0
 
@@ -239,9 +223,20 @@ class ApuViewer:
                                    fg="#101010" if self.inertia else "#9a9a9a")
 
     def toggle_inertia(self):
+        """惯性同时作用于声音：播放中切换会从当前位置重新起播，立刻能听出差别"""
         self.inertia = not self.inertia
         self.paint_inertia_button()
+        if self.playing:
+            self.start_audio(self.position)
+            self.play_from = self.position
+            self.play_clock = time.monotonic()
         self.update_dynamic()
+
+    def audio_source(self):
+        """当前该用的混音：开惯性就用滤过的那一版，关就是芯片原始输出"""
+        if self.inertia and self.mix_speaker is not None:
+            return self.mix_speaker
+        return self.mix
 
     def set_window(self, ms):
         self.window_ms = ms
@@ -255,8 +250,13 @@ class ApuViewer:
         self.duration = max(len(self.mix) / SAMPLE_RATE, 0.001)
         if "tracks" in view:
             self.tracks = view["tracks"]
+            self.mix_speaker = view.get("mix_speaker")
         else:                                    # 直接给了 render_channels 的结果
-            self.tracks = prepare(view)["tracks"]
+            prepared = prepare(view)
+            self.tracks = prepared["tracks"]
+            self.mix_speaker = prepared["mix_speaker"]
+        if self.mix_speaker is None:             # 老数据没有这一项就现算
+            self.mix_speaker = speaker_filter(self.mix)
         self.position = 0.0
         self.last_reading = ("--", 0.0)
         self.redraw_static()
@@ -401,7 +401,7 @@ class ApuViewer:
         """当前时刻叠加后的频谱：横轴频率线性，纵轴振幅（dB）"""
         size = SPECTRUM_SIZE
         start = max(center - size // 2, 0)
-        segment = self.mix[start:start + size]
+        segment = (self.mix_speaker if self.inertia else self.mix)[start:start + size]
         if len(segment) < 64:
             return
         if len(segment) < size:                      # 尾部补零，保证频率分辨率一致
@@ -522,7 +522,7 @@ class ApuViewer:
         """从 offset 处切一段写成临时 wav 再播放，这样就不用处理播放器的定位问题"""
         self.stop_audio()
         path = os.path.join(tempfile.gettempdir(), "rp2a03_view.wav")
-        write_wav(path, self.mix[int(offset * SAMPLE_RATE):])
+        write_wav(path, self.audio_source()[int(offset * SAMPLE_RATE):])
         self.player = Player(path)
         self.player.start()
 

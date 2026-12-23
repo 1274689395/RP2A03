@@ -12,6 +12,8 @@ import numpy as np
 from .Channels import SAMPLE_RATE
 
 BLOCK = 2048                    # 高通滤波分块长度，块内用累加和代替逐点递推
+SPEAKER_CUTOFF = 5000.0         # 电视喇叭/输出级惯性的等效截止频率
+SPEAKER_TAPS = 96               # 指数响应截断长度（约 8 个时间常数）
 
 
 def mix_sample(pulse1, pulse2, triangle, noise, dmc):
@@ -51,6 +53,32 @@ def high_pass(buf, cutoff=37.0, sr=SAMPLE_RATE):
         y = float(fade_out[len(block) - 1] * acc[-1])
         out[start:start + len(block)] = fade_out[:len(block)] * acc
     return out
+
+
+def speaker_kernel(cutoff=SPEAKER_CUTOFF, taps=SPEAKER_TAPS, poles=2):
+    """模拟喇叭惯性的因果低通核：两级 RC 串联的指数响应
+
+    不用线性相位（窗函数 sinc）的原因：那种滤波器会在跳变“之前”就开始塌陷
+    （Gibbs 预振铃），物理上不存在——纸盆不可能在电压还没变时就先动。
+    RC 是因果的，跳变之后指数逼近新值，和示波器上真实喇叭的输出一致。
+    """
+    alpha = 1 - math.exp(-2 * math.pi * cutoff / SAMPLE_RATE)
+    kernel = alpha * (1 - alpha) ** np.arange(taps)
+    for _ in range(poles - 1):
+        kernel = np.convolve(kernel, kernel)
+    return (kernel / kernel.sum()).astype(np.float32)
+
+
+SPEAKER_KERNEL = speaker_kernel()
+
+
+def speaker_filter(samples, kernel=SPEAKER_KERNEL):
+    """给整首曲子加喇叭惯性。用 FFT 做因果卷积，700 万采样点约 0.4 秒"""
+    samples = np.asarray(samples, dtype=np.float32)
+    length = len(samples) + len(kernel) - 1
+    size = 1 << (length - 1).bit_length()            # 补到 2 的幂，FFT 更快
+    spectrum = np.fft.rfft(samples, size) * np.fft.rfft(kernel, size)
+    return np.fft.irfft(spectrum, size)[:len(samples)].astype(np.float32)
 
 
 def normalize(buf, peak=0.9):
