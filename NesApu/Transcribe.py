@@ -22,6 +22,7 @@
 import os
 import subprocess
 import tempfile
+import time
 import wave
 
 import numpy as np
@@ -45,23 +46,42 @@ def _decode_with_soundfile(path):
     return data.mean(axis=1), sr
 
 
-def _decode_with_ffmpeg(path):
+class Cancelled(Exception):
+    """用户按了「中止」"""
+
+
+def _check(cancel):
+    """每个阶段开始时看一眼有没有被中止；解码时的 ffmpeg 会被直接杀掉"""
+    if cancel is not None and cancel.is_set():
+        raise Cancelled()
+
+
+def _decode_with_ffmpeg(path, cancel=None):
     """soundfile 打不开的格式（比如 m4a）交给 ffmpeg"""
     wav_path = os.path.join(tempfile.gettempdir(), "nes_apu_decode.wav")
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-ac", "1",
-                    "-ar", str(TARGET_SR), "-sample_fmt", "s16", wav_path], check=True)
+    proc = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-ac", "1",
+                             "-ar", str(TARGET_SR), "-sample_fmt", "s16", wav_path])
+    while proc.poll() is None:
+        if cancel is not None and cancel.is_set():
+            proc.kill()
+            proc.wait()
+            raise Cancelled()
+        time.sleep(0.05)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg 解码失败（退出码 {proc.returncode}）")
     with wave.open(wav_path) as w:
         sr = w.getframerate()
         data = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
     return data.astype(np.float32) / 32768.0, sr
 
 
-def load_audio(path):
+def load_audio(path, cancel=None):
     """把任意音频读成 22050Hz 单声道 float32"""
     errors = []
     for reader in (_decode_with_soundfile, _decode_with_ffmpeg):
         try:
-            data, sr = reader(path)
+            data, sr = (reader(path) if reader is _decode_with_soundfile
+                        else reader(path, cancel))
             break
         except Exception as exc:                     # 换下一种解码器
             errors.append(f"{reader.__name__}: {exc}")
@@ -508,22 +528,27 @@ def active_beats(energy, bpm, phase, duration, gate):
     return gate[frames], level
 
 
-def transcribe(path, progress=None, bpm=None):
+def transcribe(path, progress=None, bpm=None, cancel=None):
     """
     音频 -> (曲名, BPM, song, 统计文字)。
 
     progress 会收到 ("progress", "文字")，界面拿它更新状态栏。
+    cancel 是 threading.Event：置位后尽快停下并抛 Cancelled，
+    粒度是"一个分析阶段"，重活集中在几步 numpy 调用里，所以中止最多等一两秒。
     """
     notify = progress or (lambda message: None)
 
+    _check(cancel)
     notify(("progress", "正在解码音频…"))
-    data = load_audio(path)
+    data = load_audio(path, cancel)
+    _check(cancel)
     duration = len(data) / TARGET_SR
     if duration < 1.0:
         raise RuntimeError("音频太短了，至少要 1 秒")
 
     notify(("progress", "正在分析频谱…"))
     mag = stft(data)
+    _check(cancel)
     flux = onset_envelope(mag)
     if bpm is None:
         bpm, phase = estimate_tempo(flux)
@@ -534,10 +559,12 @@ def transcribe(path, progress=None, bpm=None):
     energy = frame_energy(mag)
     gate = energy > max(float(np.percentile(energy, 90)) * 0.06, 1e-4)
 
+    _check(cancel)
     melody, _ = track_voice(mag, 58, 88, penalty=0.35, harmonics=8, decay=0.75, tilt=0.02)
     melody = median_filter(melody, 5)
     melody_events = fit_octave(legato(pitch_to_events(melody, gate)), 60, 79)
 
+    _check(cancel)
     bass, _ = track_voice(mag, 26, 48, penalty=0.5, harmonics=6, decay=0.7, tilt=-0.01)
     bass = median_filter(bass, 7)
     bass_events = legato(pitch_to_events(bass, gate, min_frames=5))
@@ -545,14 +572,17 @@ def transcribe(path, progress=None, bpm=None):
         bass_events = [(s, e, n + 12) for s, e, n in bass_events]   # 低到听不见，整体升八度
 
     notify(("progress", "正在识别和声…"))
+    _check(cancel)
     chroma_map = smooth_chroma(chroma(mag))
     chords, _ = chord_frames(chroma_map, bpm, phase, duration, bass)
     active, level = active_beats(energy, bpm, phase, duration, gate)
 
     notify(("progress", "正在找鼓点…"))
+    _check(cancel)
     noise_hits, kick_hits, peaks = drum_hits(mag, flux)
 
     notify(("progress", "正在整理乐谱…"))
+    _check(cancel)
     song = {
         "pulse1": quantize(melody_events, bpm),
         "pulse2": arpeggio_track(chords, active, offset_beats=phase * bpm / 60, levels=level),

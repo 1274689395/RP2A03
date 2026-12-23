@@ -51,6 +51,8 @@ class App:
         self.root = root
         self.viewer = None
         self.current = None
+        self.pending = None            # 选好但还没转换的音频
+        self.cancel_event = None       # 正在转换时才有，用来中止
         self.title_text = "8bit 音乐"
         self.duration_text = "0:00"
         self.busy = False
@@ -89,9 +91,21 @@ class App:
         self.listbox.pack(fill=tk.BOTH, expand=True, pady=6)
         self.listbox.bind("<<ListboxSelect>>", self.on_select)
 
-        self.import_button = self.make_button(left, "导入现代音乐并转换…", self.import_audio)
-        self.import_button.pack(fill=tk.X, pady=(0, 6))
-        self.export_button = self.make_button(left, "导出 8bit 音乐…", self.export_audio)
+        self.import_button = self.make_button(left, "导入现代音乐…", self.import_audio)
+        self.import_button.pack(fill=tk.X, pady=(0, 4))
+
+        self.source_label = tk.Label(left, text="尚未选择文件", bg=PANEL, fg=DIM, font=(family, 8),
+                                     wraplength=200, justify=tk.LEFT, anchor="w")
+        self.source_label.pack(fill=tk.X, pady=(0, 6))
+
+        row = tk.Frame(left, bg=PANEL)
+        row.pack(fill=tk.X, pady=(0, 6))
+        self.convert_button = self.make_button(row, "开始转换", self.start_convert)
+        self.convert_button.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.abort_button = self.make_button(row, "中止", self.abort_convert)
+        self.abort_button.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(6, 0))
+
+        self.export_button = self.make_button(left, "保存 8bit 音乐…", self.export_audio)
         self.export_button.pack(fill=tk.X, pady=(0, 6))
         self.open_button = self.make_button(left, "打开乐谱…", self.open_file)
         self.open_button.pack(fill=tk.X)
@@ -136,8 +150,13 @@ class App:
             self.open_score(path)
 
     # ---------- 任务调度：所有重活都在后台线程 ----------
-    def run_job(self, label, work, done):
-        """work(queue) 在后台跑，可以往 queue 里塞 ("progress", 文字)"""
+    def run_job(self, label, work, done, cancellable=False):
+        """work(queue) 在后台跑，可以往 queue 里塞 ("progress", 文字)
+
+        cancellable=True 时创建 cancel_event，界面点「中止」会把它置位，
+        后台的 transcribe 每个阶段检查一次，停下后回一个 cancelled 消息。
+        """
+        self.cancel_event = threading.Event() if cancellable else None
         self.set_busy(True, label)
         self.queue = queue.Queue()
 
@@ -145,7 +164,10 @@ class App:
             try:
                 result = work(self.queue)
             except Exception as exc:                    # 出错了也要回到主线程说一声
-                self.queue.put(("error", exc))
+                if exc.__class__.__name__ == "Cancelled":
+                    self.queue.put(("cancelled", None))
+                else:
+                    self.queue.put(("error", exc))
             else:
                 self.queue.put(("done", result))
 
@@ -163,10 +185,16 @@ class App:
                 self.status.config(text=payload)
             elif kind == "error":
                 finished = True
+                self.cancel_event = None
                 self.set_busy(False, "")
                 messagebox.showerror("出错了", str(payload))
+            elif kind == "cancelled":
+                finished = True
+                self.cancel_event = None
+                self.set_busy(False, "已中止转换")
             elif kind == "done":
                 finished = True
+                self.cancel_event = None
                 self.set_busy(False, "")
                 done(payload)
         if not finished:
@@ -174,13 +202,21 @@ class App:
 
     def set_busy(self, busy, text):
         self.busy = busy
-        state = tk.DISABLED if busy else tk.NORMAL
-        self.listbox.config(state=state)
-        self.open_button.config(state=state)
-        self.import_button.config(state=state)
-        self.export_button.config(state=state)
+        self.listbox.config(state=tk.DISABLED if busy else tk.NORMAL)
+        self.refresh_buttons()
         self.status.config(text=text)
         self.root.config(cursor="watch" if busy else "")
+
+    def refresh_buttons(self):
+        """按当前状态决定哪些按钮能按"""
+        idle = not self.busy
+        self.open_button.config(state=tk.NORMAL if idle else tk.DISABLED)
+        self.import_button.config(state=tk.NORMAL if idle else tk.DISABLED)
+        self.export_button.config(state=tk.NORMAL if idle and self.viewer else tk.DISABLED)
+        self.convert_button.config(
+            state=tk.NORMAL if idle and self.pending else tk.DISABLED)
+        converting = self.busy and self.cancel_event is not None
+        self.abort_button.config(state=tk.NORMAL if converting else tk.DISABLED)
 
     # ---------- 打开乐谱 ----------
     def open_score(self, path):
@@ -280,21 +316,37 @@ class App:
 
     # ---------- 导入音频，一键转换 ----------
     def import_audio(self):
+        """只挑文件，不立刻扒谱——扒之前可以先看清楚选的是哪首"""
         if self.busy:
             return
-        path = filedialog.askopenfilename(title="选择要转换的音频", filetypes=AUDIO_TYPES)
-        if path:
-            self.convert_audio(path)
+        path = filedialog.askopenfilename(title="选择要转换的现代音乐", filetypes=AUDIO_TYPES)
+        if not path:
+            return
+        self.pending = path
+        self.source_label.config(text=f"待转换：{path}", fg=TEXT)
+        self.status.config(text="已选择文件\n点「开始转换」开始扒谱")
+        self.refresh_buttons()
+
+    def start_convert(self):
+        if self.busy or not self.pending:
+            return
+        self.convert_audio(self.pending)
+
+    def abort_convert(self):
+        if self.cancel_event is not None:
+            self.cancel_event.set()
+            self.status.config(text="正在中止…")
 
     def convert_audio(self, path):
-        """音频 -> 乐谱 -> 直接播放。全程后台线程，界面不会卡"""
+        """音频 -> 乐谱 -> 直接播放。全程后台线程，可随时中止"""
         from .Transcribe import transcribe              # 用到时才导入，启动更快
 
         target = os.path.join(score_folder(), os.path.splitext(os.path.basename(path))[0] + ".json")
 
         def work(queue):
             queue.put(("progress", "正在解码音频…"))
-            name, bpm, song, stats = transcribe(path, progress=queue.put)
+            # 事件在 run_job 里创建，所以在线程里取，不能提前捕获
+            name, bpm, song, stats = transcribe(path, progress=queue.put, cancel=self.cancel_event)
 
             queue.put(("progress", "正在保存乐谱…"))
             save_score(song, target, name=name, bpm=bpm)
@@ -313,9 +365,11 @@ class App:
             seconds = view["mix"].size / 44100
             self.duration_text = f"{int(seconds) // 60}:{int(seconds) % 60:02d}"
             self.status.config(text=f"{name}\n{stats}\n已保存到 Scores 文件夹")
+            self.source_label.config(text=f"已转换：{path}", fg=TEXT)
             self.root.title(f"RP2A03 · {name}")
+            self.refresh_buttons()
 
-        self.run_job("正在转换，请稍等…", work, done)
+        self.run_job("正在转换，可以随时按「中止」…", work, done, cancellable=True)
 
 
 def run():
