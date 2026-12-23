@@ -1,5 +1,6 @@
 """
-波形查看器：左边是六个通道的波形，右边是播放进度条和实时音高。
+波形查看器：左边是五条通道（两方波、三角波、噪声、采样）加上混音的六条轨道波形，
+右边是播放进度条和实时音高。
 
 用 Tkinter 画图（Python 自带，不用装任何东西），
 播放声音交给系统自带的播放器（Windows winsound、macOS afplay、Linux aplay/paplay/ffplay）。
