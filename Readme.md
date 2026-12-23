@@ -46,6 +46,10 @@ Music/                  用来转换的原始音频（示例：LifeFlow.mp3）
 Tools/MidiToScore.py    MIDI 转乐谱（需要 pip install mido）
 Tools/AudioToScore.py   音频转乐谱（命令行入口，算法在 NesApu/Transcribe.py）
 Tools/MakeSplash.py     生成启动画面图片
+Web/engine.js           浏览器版合成引擎（和 Channels.py 逐样本对齐）
+Web/transcribe.js       浏览器版扒谱（Transcribe.py 的移植）
+Web/transcribe-worker.js 把扒谱放进 Worker，界面不卡
+Web/viewer.html         在线波形查看器，可导入音频直接转换
 assets/Splash.png       启动画面（PyInstaller --splash 使用）
 Demo.wav                示例曲的输出（可用命令重新生成）
 Readme.md               本文件
@@ -142,6 +146,22 @@ Linux / macOS 用 `./Build.sh`，产物是 `dist/RP2A03`。
 浏览器按 `Web/engine.js`（和 `Channels.py` 同一套算法）现场合成，刷新时只算可见窗口。
 `node` 下可以核对两边是否一致：Demo 曲 108 万采样里，三角波/噪声/DMC 完全相同，
 方波只有 0.02% 的采样差 1（浮点取整）。
+
+### 在网页里直接扒谱
+
+点「导入音频并转换…」选一首本地的 mp3 / wav / m4a / ogg / flac，浏览器就会自己扒谱，
+不用装 Python 也不用上传到任何服务器（文件只在本机内存里走一遍）：
+
+    AudioContext 解码 → Web/transcribe.js（重采样、频谱、旋律/贝斯/和弦/鼓点）→ Web/engine.js 合成
+
+`Web/transcribe.js` 是 `NesApu/Transcribe.py` 的逐函数移植，同样用谐波显著度 + Viterbi 追声部、
+频谱通量找鼓点、自相关估 BPM、量化到 1/32 拍。换采样率的结果也一致：
+
+    30 秒片段（44.1kHz / 22.05kHz 输入）  Python：BPM 120 · 旋律 45 · 贝斯 11 · 鼓点 26
+                                         浏览器：BPM 120 · 旋律 45 · 贝斯 11 · 鼓点 26
+
+计算放在 `Web/transcribe-worker.js` 里跑，所以扒谱时界面不卡，遮罩上会显示当前步骤和百分比。
+转换完成的曲子会加进下拉框，来去自由，选中即可播放和看波形。
 
 ## 界面操作
 

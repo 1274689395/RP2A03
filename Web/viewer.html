@@ -25,14 +25,19 @@
   #stage { position: relative; flex: 1; padding: 0 10px 8px; min-height: 0; }
   canvas { display: block; width: 100%; height: 100%; }
   #overlay { position: absolute; inset: 0; display: none; place-items: center;
-             background: rgba(10,10,10,.82); font-size: 14px; color: #4ec9b0; }
+             background: rgba(10,10,10,.82); font-size: 14px; color: #4ec9b0;
+             text-align: center; line-height: 1.9; }
   #overlay.show { display: grid; }
+  #ov-pct { font-family: Courier, monospace; color: #ffd866; }
   .note { color: #6f6f6f; font-size: 12px; }
 </style>
 </head>
 <body>
 <header>
   <select id="song"></select>
+  <div class="sep"></div>
+  <button id="import">导入音频并转换…</button>
+  <input type="file" id="file" accept="audio/*" hidden>
   <button id="play">▶ 播放</button>
   <button id="stop">■</button>
   <div class="sep"></div>
@@ -47,7 +52,7 @@
 
 <div id="stage">
   <canvas id="scope"></canvas>
-  <div id="overlay"><div>正在合成波形…<span id="ov-pct">0%</span></div></div>
+  <div id="overlay"><div><div id="ov-label">正在合成波形…</div><div id="ov-pct">0%</div></div></div>
 </div>
 
 <audio id="audio" preload="auto"></audio>
@@ -94,7 +99,7 @@ function fft(re, im) {
 
 // ---------------------------------------------------------------- 状态
 const state = {
-  channels: null, key: null, windowMs: 10, inertia: true,
+  channels: null, key: null, windowMs: 10, inertia: true, user: null,
   audioCtx: null, source: null, filters: null,
 };
 
@@ -322,17 +327,24 @@ function updatePitch() {
 // ---------------------------------------------------------------- 加载曲目
 let manifest = [];
 
+function showOverlay(text, note) {
+  $("ov-label").textContent = text;
+  $("ov-pct").textContent = note === undefined ? "" : note;
+  $("overlay").classList.add("show");
+}
+
+function hideOverlay() { $("overlay").classList.remove("show"); }
+
 async function loadSong(key) {
   const meta = manifest.find((m) => m.key === key);
   if (!meta) return;
-  $("overlay").classList.add("show");
-  $("ov-pct").textContent = "10%";
+  showOverlay("正在合成波形…", "10%");
   audio.src = "data/" + key + ".mp3";
   audio.load();
 
   const score = await (await fetch("data/" + key + ".json")).json();
   await new Promise((r) => setTimeout(r, 30));       // 让遮罩先画出来
-  $("ov-pct").textContent = meta.seconds > 60 ? "40%（长曲目要几秒）" : "40%";
+  showOverlay("正在合成波形…", meta.seconds > 60 ? "40%（长曲目要几秒）" : "40%");
   await new Promise((r) => setTimeout(r, 10));
 
   const channels = synth(score.song, score.bpm);     // 同步合成，会占用一小会儿主线程
@@ -348,10 +360,138 @@ async function loadSong(key) {
   state.channels = channels;
   state.peaks = peaks;
   state.key = key;
-  $("ov-pct").textContent = "100%";
-  $("overlay").classList.remove("show");
+  state.user = null;
+  $("play").textContent = "▶ 播放";
+  hideOverlay();
   draw();
 }
+
+// ---------------------------------------------------------------- 导入音频并扒谱
+const USER_KEY = "__user__";
+let worker = null;
+
+function wavBlob(samples, sampleRate) {
+  const n = samples.length;
+  const view = new DataView(new ArrayBuffer(44 + n * 2));
+  const tag = (offset, text) => {
+    for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
+  };
+  tag(0, "RIFF"); view.setUint32(4, 36 + n * 2, true); tag(8, "WAVE");
+  tag(12, "fmt "); view.setUint32(16, 16, true); view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true); view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true); view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  tag(36, "data"); view.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) {
+    const v = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(44 + i * 2, v < 0 ? v * 32768 : v * 32767, true);
+  }
+  return new Blob([view.buffer], { type: "audio/wav" });
+}
+
+function measurePeaks(channels) {
+  const peaks = {};
+  for (const [track] of TRACKS) {
+    let peak = 1;
+    const values = channels[track];
+    for (let i = 0; i < values.length; i += 7) peak = Math.max(peak, Math.abs(values[i]));
+    peaks[track] = peak;
+  }
+  return peaks;
+}
+
+function activateUser() {
+  const user = state.user;
+  if (!user) return;
+  audio.pause();
+  audio.src = user.url;
+  audio.load();
+  state.channels = user.channels;
+  state.peaks = user.peaks;
+  state.key = USER_KEY;
+  $("play").textContent = "▶ 播放";
+  hideOverlay();
+  draw();
+}
+
+function onWorkerMessage(data, name) {
+  if (data.type === "progress") {
+    showOverlay(data.text || "正在扒谱…", data.pct + "%");
+    return;
+  }
+  if (data.type === "error") {
+    showOverlay("扒谱出错：" + data.message, "");
+    $("import").disabled = false;
+    return;
+  }
+
+  const channels = data.channels;
+  channels.name = name;
+  channels.bpm = data.bpm;
+  if (state.user && state.user.url) URL.revokeObjectURL(state.user.url);
+  state.user = {
+    channels,
+    peaks: measurePeaks(channels),
+    url: URL.createObjectURL(wavBlob(data.mix, SR)),
+    name,
+  };
+
+  let option = [...$("song").children].find((o) => o.value === USER_KEY);
+  if (!option) {
+    option = document.createElement("option");
+    option.value = USER_KEY;
+    $("song").appendChild(option);
+  }
+  option.textContent = `${name}（${data.stats}）`;
+  $("song").value = USER_KEY;
+  $("import").disabled = false;
+  activateUser();
+}
+
+async function importAudio(file) {
+  audio.pause();
+  $("import").disabled = true;
+  showOverlay("正在解码音频…", file.name);
+
+  let buffer;
+  try {
+    const bytes = await file.arrayBuffer();
+    // 借一个空 OfflineAudioContext 解码，不占用播放用的那个
+    const decoder = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)
+      (1, 1, 44100);
+    buffer = await decoder.decodeAudioData(bytes);
+  } catch (error) {
+    showOverlay("这个文件解不开（浏览器支持 mp3 / wav / m4a / ogg / flac）：" + error.message, "");
+    $("import").disabled = false;
+    return;
+  }
+
+  let mono;
+  if (buffer.numberOfChannels === 1) {
+    mono = buffer.getChannelData(0).slice();
+  } else {
+    const left = buffer.getChannelData(0), right = buffer.getChannelData(1);
+    mono = new Float32Array(left.length);
+    for (let i = 0; i < left.length; i++) mono[i] = (left[i] + right[i]) / 2;
+  }
+
+  if (worker) worker.terminate();
+  worker = new Worker("transcribe-worker.js");
+  worker.onmessage = (event) => onWorkerMessage(event.data, file.name);
+  worker.onerror = (event) => {
+    showOverlay("扒谱出错：" + event.message, "");
+    $("import").disabled = false;
+  };
+  worker.postMessage({ samples: mono, sampleRate: buffer.sampleRate, name: file.name },
+                     [mono.buffer]);
+}
+
+$("import").onclick = () => $("file").click();
+$("file").onchange = (event) => {
+  const file = event.target.files[0];
+  event.target.value = "";                           // 同一个文件也能再导一次
+  if (file) importAudio(file);
+};
 
 // ---------------------------------------------------------------- 播放
 function setupAudioGraph() {
@@ -412,7 +552,10 @@ function buildUI() {
     option.textContent = `${item.name}　${Math.round(item.seconds)}s`;
     select.appendChild(option);
   }
-  select.onchange = () => loadSong(select.value);
+  select.onchange = () => {
+    if (select.value === USER_KEY) activateUser();
+    else loadSong(select.value);
+  };
 
   const zooms = $("zooms");
   for (const ms of WINDOWS) {
@@ -440,9 +583,7 @@ audio.addEventListener("ended", () => { $("play").textContent = "▶ 播放"; })
 window.addEventListener("resize", resize);
 
 window.addEventListener("error", (event) => {
-  const box = $("overlay");
-  box.classList.add("show");
-  box.textContent = "出错了：" + event.message;
+  showOverlay("出错了：" + event.message, "");
 });
 
 (async function main() {
