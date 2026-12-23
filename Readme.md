@@ -40,6 +40,8 @@ Scores/                 乐谱文件，一首曲子一个 .json
 Music/                  用来转换的原始音频（示例：LifeFlow.mp3）
 Tools/MidiToScore.py    MIDI 转乐谱（需要 pip install mido）
 Tools/AudioToScore.py   音频转乐谱（命令行入口，算法在 NesApu/Transcribe.py）
+Tools/MakeSplash.py     生成启动画面图片
+assets/Splash.png       启动画面（PyInstaller --splash 使用）
 Demo.wav                示例曲的输出（可用命令重新生成）
 Readme.md               本文件
 ```
@@ -98,6 +100,10 @@ dist\RP2A03.exe
 - 「打开乐谱…」可以临时打开放在任何位置的 json
 
 因为渲染和扒谱都放在后台线程，转换时按钮只是变灰、状态栏滚动进度，窗口本身不会假死。
+
+双击 exe 会**立刻弹出启动画面**（[assets/Splash.png](assets/Splash.png)，像素风标题 + 六条通道波形），
+解包和加载 numpy 的过程中实时显示「正在加载音频引擎 ▓▓▓░░ 60%」这样的进度文字，
+全部就绪后自动关闭、进入主窗口。想换皮肤就改 [Tools/MakeSplash.py](Tools/MakeSplash.py) 再重新生成图片。
 
 第一次运行会在 exe 旁边生成 `Scores` 文件夹并放进去三个示例乐谱；把新转出来的 json 丢进去，重启程序就会出现在列表里。
 

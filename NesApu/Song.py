@@ -12,6 +12,8 @@
 音高用 MIDI 数字（60 = 中央 C），None 表示休止；拍数可以是小数。
 """
 
+from functools import lru_cache
+
 import numpy as np
 
 from .Channels import (CPU_CLOCK, DMC_CYCLES, SAMPLE_RATE, dmc_decode, dmc_encode,
@@ -30,6 +32,7 @@ def make_kick(rate, ms=110):
     return (64 + 60 * np.sin(phase) * np.exp(-t * 32)).astype(np.int32)
 
 
+@lru_cache(maxsize=4)
 def drum_sample(rate_index=15):
     """给 DMC 通道准备一个合成出来的底鼓采样，走一遍真正的 1bit 编解码"""
     rate = CPU_CLOCK / DMC_CYCLES[rate_index]

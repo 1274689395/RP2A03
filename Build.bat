@@ -2,11 +2,11 @@
 cd /d "%~dp0"
 
 echo [1/2] Installing dependencies...
-python -m pip install --upgrade pyinstaller numpy soundfile
+python -m pip install --upgrade pyinstaller numpy soundfile pillow
 if errorlevel 1 goto fail
 
 echo [2/2] Building dist\RP2A03.exe ...
-python -m pyinstaller --noconfirm --clean --onefile --windowed --name RP2A03 --add-data "Scores;Scores" Launcher.py
+python -m pyinstaller --noconfirm --clean RP2A03.spec
 if errorlevel 1 goto fail
 
 echo.
