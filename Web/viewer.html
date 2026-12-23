@@ -25,14 +25,19 @@
   #stage { position: relative; flex: 1; padding: 0 10px 8px; min-height: 0; }
   canvas { display: block; width: 100%; height: 100%; }
   #overlay { position: absolute; inset: 0; display: none; place-items: center;
-             background: rgba(10,10,10,.82); font-size: 14px; color: #4ec9b0; }
+             background: rgba(10,10,10,.82); font-size: 14px; color: #4ec9b0;
+             text-align: center; line-height: 1.9; }
   #overlay.show { display: grid; }
+  #ov-pct { font-family: Courier, monospace; color: #ffd866; }
   .note { color: #6f6f6f; font-size: 12px; }
 </style>
 </head>
 <body>
 <header>
   <select id="song"></select>
+  <div class="sep"></div>
+  <button id="import">导入音频并转换…</button>
+  <input type="file" id="file" accept="audio/*" hidden>
   <button id="play">▶ 播放</button>
   <button id="stop">■</button>
   <div class="sep"></div>
@@ -47,14 +52,14 @@
 
 <div id="stage">
   <canvas id="scope"></canvas>
-  <div id="overlay"><div>正在合成波形…<span id="ov-pct">0%</span></div></div>
+  <div id="overlay"><div><div id="ov-label">正在合成波形…</div><div id="ov-pct">0%</div></div></div>
 </div>
 
 <audio id="audio" preload="auto"></audio>
 
 <script src="engine.js"></script>
 <script>
-const { SR, synth, mixAt, rcFilter, midiToFreq } = RP2A03;
+const { SR, synth, mixAt, rcFilter, midiToFreq, rfft } = RP2A03;
 
 const TRACKS = [
   ["pulse1", "PULSE1", "#4ec9b0"],
@@ -64,38 +69,13 @@ const TRACKS = [
   ["dmc", "DMC", "#c586c0"],
 ];
 const WINDOWS = [2, 5, 10, 20, 50];
-
-// ---------------------------------------------------------------- FFT（频谱）
-function fft(re, im) {
-  const n = re.length;
-  for (let i = 1, j = 0; i < n; i++) {
-    let bit = n >> 1;
-    for (; j & bit; bit >>= 1) j ^= bit;
-    j ^= bit;
-    if (i < j) { [re[i], re[j]] = [re[j], re[i]]; [im[i], im[j]] = [im[j], im[i]]; }
-  }
-  for (let len = 2; len <= n; len <<= 1) {
-    const ang = -2 * Math.PI / len;
-    const wr = Math.cos(ang), wi = Math.sin(ang);
-    for (let i = 0; i < n; i += len) {
-      let cr = 1, ci = 0;
-      for (let k = 0; k < len / 2; k++) {
-        const ur = re[i + k], ui = im[i + k];
-        const vr = re[i + k + len / 2] * cr - im[i + k + len / 2] * ci;
-        const vi = re[i + k + len / 2] * ci + im[i + k + len / 2] * cr;
-        re[i + k] = ur + vr; im[i + k] = ui + vi;
-        re[i + k + len / 2] = ur - vr; im[i + k + len / 2] = ui - vi;
-        const nr = cr * wr - ci * wi;
-        ci = cr * wi + ci * wr; cr = nr;
-      }
-    }
-  }
-}
+const FFT_SIZE = 2048;
 
 // ---------------------------------------------------------------- 状态
 const state = {
-  channels: null, key: null, windowMs: 10, inertia: true,
-  audioCtx: null, source: null, filters: null,
+  channels: null, key: null, windowMs: 10, inertia: true, user: null,
+  audioCtx: null, source: null, filters: null, layer: null,
+  buffer: null, re: null, im: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -114,33 +94,55 @@ function prepareCanvas(c, ratio) {
   return rect;
 }
 
-function drawStatic() {
-  const w = canvas.clientWidth, h = canvas.clientHeight;
-  ctx.fillStyle = "#141414"; ctx.fillRect(0, 0, w, h);
+function layout() {
+  const h = canvas.clientHeight;
   const lanes = TRACKS.length, spectrumRatio = 1.7, top = 26;
   const unit = (h - top) / (lanes + spectrumRatio);
-  const spectrumH = unit * spectrumRatio;
-  state.unit = unit; state.top = top; state.spectrumH = spectrumH;
+  state.unit = unit; state.top = top; state.spectrumH = unit * spectrumRatio;
+}
+
+// 网格、标签、分道底色都是静止的：画一次存到离屏画布，之后每帧只贴图
+function drawStatic(g) {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  const unit = state.unit, top = state.top, spectrumH = state.spectrumH;
+  const lanes = TRACKS.length;
+  g.fillStyle = "#141414"; g.fillRect(0, 0, w, h);
 
   TRACKS.forEach(([key, label, color], i) => {
     const y = top + i * unit;
-    ctx.fillStyle = i % 2 ? "#202020" : "#141414";
-    ctx.fillRect(0, y, w, unit);
-    ctx.strokeStyle = "#333"; ctx.beginPath();
-    ctx.moveTo(0, y + unit / 2); ctx.lineTo(w, y + unit / 2); ctx.stroke();
-    ctx.fillStyle = "#202020"; ctx.fillRect(4, y + 3, 66, 15);
-    ctx.fillStyle = color; ctx.font = "11px Courier, monospace";
-    ctx.fillText(label, 8, y + 15);
+    g.fillStyle = i % 2 ? "#202020" : "#141414";
+    g.fillRect(0, y, w, unit);
+    g.strokeStyle = "#333"; g.beginPath();
+    g.moveTo(0, y + unit / 2); g.lineTo(w, y + unit / 2); g.stroke();
+    g.fillStyle = "#202020"; g.fillRect(4, y + 3, 66, 15);
+    g.fillStyle = color; g.font = "11px Courier, monospace";
+    g.fillText(label, 8, y + 15);
     for (const q of [1, 2, 3]) {
-      ctx.strokeStyle = "#262626"; ctx.beginPath();
-      ctx.moveTo(w * q / 4, y); ctx.lineTo(w * q / 4, y + unit); ctx.stroke();
+      g.strokeStyle = "#262626"; g.beginPath();
+      g.moveTo(w * q / 4, y); g.lineTo(w * q / 4, y + unit); g.stroke();
     }
   });
 
   const sy = top + lanes * unit;
-  ctx.fillStyle = "#1e1e1e"; ctx.fillRect(0, sy, w, spectrumH);
-  ctx.fillStyle = "#9cdcfe"; ctx.font = "11px Courier, monospace";
-  ctx.fillText("MIX 频谱 · 当前时刻叠加 · 0–22.05kHz 线性", 8, sy + 15);
+  g.fillStyle = "#1e1e1e"; g.fillRect(0, sy, w, spectrumH);
+  g.fillStyle = "#9cdcfe"; g.font = "11px Courier, monospace";
+  g.fillText("MIX 频谱 · 当前时刻叠加 · 0–22.05kHz 线性", 8, sy + 15);
+}
+
+function drawLayer() {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  layout();
+  if (!state.layer || state.layer.width !== canvas.width
+      || state.layer.height !== canvas.height) {
+    const layer = document.createElement("canvas");
+    layer.width = canvas.width;
+    layer.height = canvas.height;
+    const g = layer.getContext("2d");
+    g.setTransform(canvas.width / w, 0, 0, canvas.height / h, 0, 0);
+    drawStatic(g);
+    state.layer = layer;
+  }
+  ctx.drawImage(state.layer, 0, 0, w, h);
 }
 
 function drawWave(key, color, index) {
@@ -187,36 +189,51 @@ function drawSpectrum() {
   const top = state.top + TRACKS.length * state.unit;
   const h = state.spectrumH;
   const innerTop = top + 22, bottom = top + h - 20;
-  const size = 2048;
+  const size = FFT_SIZE;
   const center = Math.floor(currentTime() * SR);
   const start = Math.max(0, center - size / 2);
 
-  const re = new Float32Array(size), im = new Float32Array(size);
+  if (!state.buffer) {
+    state.buffer = new Float64Array(size);
+    state.re = new Float64Array(size / 2 + 1);
+    state.im = new Float64Array(size / 2 + 1);
+  }
+  const buffer = state.buffer, re = state.re, im = state.im;
   for (let i = 0; i < size; i++) {
     const index = start + i;
     const v = index < ch.length ? mixAt(ch, index) : 0;
     const win = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (size - 1));
-    re[i] = v * win;
+    buffer[i] = v * win;
   }
-  fft(re, im);
+  rfft(buffer, re, im);
 
   const bins = size / 2;
-  ctx.beginPath();
-  ctx.moveTo(0, bottom);
+  const floor = -78;
   let peakBin = 1, peakDb = -999;
   const lowBin = Math.floor(60 / (SR / 2) * bins);
+
+  const db = state.db || (state.db = new Float64Array(bins));
   for (let i = 0; i < bins; i++) {
-    const mag = Math.hypot(re[i], im[i]) / (size / 4);
-    const db = 20 * Math.log10(mag + 1e-6);
-    if (i > lowBin && db > peakDb) { peakDb = db; peakBin = i; }
-    const x = i / bins * w;
-    const y = bottom - Math.max(0, Math.min(1, (db + 78) / 78)) * (bottom - innerTop);
-    ctx.lineTo(x, y);
+    const mag = Math.sqrt(re[i] * re[i] + im[i] * im[i]) / (size / 4);
+    db[i] = 20 * Math.log10(mag + 1e-6);
+    if (i > lowBin && db[i] > peakDb) { peakDb = db[i]; peakBin = i; }
   }
-  ctx.lineTo(w, bottom);
-  ctx.closePath();
-  ctx.fillStyle = "#12383c"; ctx.fill();
-  ctx.strokeStyle = "#9cdcfe"; ctx.lineWidth = 1; ctx.stroke();
+
+  // 横轴是离散的频率点，点与点之间没有“趋势”可连，所以画柱子而不是折线
+  const pitch = 4;                                   // 一根柱子连同间隙占 4px
+  const barWidth = Math.max(1, pitch - 1);
+  const columns = Math.max(32, Math.floor(w / pitch));
+  const peakColumn = Math.floor(peakBin / bins * columns);
+  for (let c = 0; c < columns; c++) {
+    const from = Math.floor(c * bins / columns);
+    const to = Math.max(from + 1, Math.floor((c + 1) * bins / columns));
+    let level = db[from];                            // 一列里取最大，峰值不会被抽掉
+    for (let i = from + 1; i < to; i++) if (db[i] > level) level = db[i];
+    const height = Math.max(0, Math.min(1, (level - floor) / -floor)) * (bottom - innerTop);
+    if (height < 1) continue;
+    ctx.fillStyle = c === peakColumn ? "#ffd866" : "#3f8f99";
+    ctx.fillRect(c * pitch + (pitch - barWidth) / 2, bottom - height, barWidth, height);
+  }
 
   for (const f of [5000, 10000, 15000, 20000]) {
     const x = f / (SR / 2) * w;
@@ -241,7 +258,7 @@ function drawSpectrum() {
 function draw() {
   if (!state.channels) return;
   const w = canvas.clientWidth, h = canvas.clientHeight;
-  drawStatic();
+  drawLayer();
   TRACKS.forEach(([key, , color], i) => drawWave(key, color, i));
   drawSpectrum();
 
@@ -322,17 +339,24 @@ function updatePitch() {
 // ---------------------------------------------------------------- 加载曲目
 let manifest = [];
 
+function showOverlay(text, note) {
+  $("ov-label").textContent = text;
+  $("ov-pct").textContent = note === undefined ? "" : note;
+  $("overlay").classList.add("show");
+}
+
+function hideOverlay() { $("overlay").classList.remove("show"); }
+
 async function loadSong(key) {
   const meta = manifest.find((m) => m.key === key);
   if (!meta) return;
-  $("overlay").classList.add("show");
-  $("ov-pct").textContent = "10%";
+  showOverlay("正在合成波形…", "10%");
   audio.src = "data/" + key + ".mp3";
   audio.load();
 
   const score = await (await fetch("data/" + key + ".json")).json();
   await new Promise((r) => setTimeout(r, 30));       // 让遮罩先画出来
-  $("ov-pct").textContent = meta.seconds > 60 ? "40%（长曲目要几秒）" : "40%";
+  showOverlay("正在合成波形…", meta.seconds > 60 ? "40%（长曲目要几秒）" : "40%");
   await new Promise((r) => setTimeout(r, 10));
 
   const channels = synth(score.song, score.bpm);     // 同步合成，会占用一小会儿主线程
@@ -348,10 +372,138 @@ async function loadSong(key) {
   state.channels = channels;
   state.peaks = peaks;
   state.key = key;
-  $("ov-pct").textContent = "100%";
-  $("overlay").classList.remove("show");
+  state.user = null;
+  $("play").textContent = "▶ 播放";
+  hideOverlay();
   draw();
 }
+
+// ---------------------------------------------------------------- 导入音频并扒谱
+const USER_KEY = "__user__";
+let worker = null;
+
+function wavBlob(samples, sampleRate) {
+  const n = samples.length;
+  const view = new DataView(new ArrayBuffer(44 + n * 2));
+  const tag = (offset, text) => {
+    for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
+  };
+  tag(0, "RIFF"); view.setUint32(4, 36 + n * 2, true); tag(8, "WAVE");
+  tag(12, "fmt "); view.setUint32(16, 16, true); view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true); view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true); view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  tag(36, "data"); view.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) {
+    const v = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(44 + i * 2, v < 0 ? v * 32768 : v * 32767, true);
+  }
+  return new Blob([view.buffer], { type: "audio/wav" });
+}
+
+function measurePeaks(channels) {
+  const peaks = {};
+  for (const [track] of TRACKS) {
+    let peak = 1;
+    const values = channels[track];
+    for (let i = 0; i < values.length; i += 7) peak = Math.max(peak, Math.abs(values[i]));
+    peaks[track] = peak;
+  }
+  return peaks;
+}
+
+function activateUser() {
+  const user = state.user;
+  if (!user) return;
+  audio.pause();
+  audio.src = user.url;
+  audio.load();
+  state.channels = user.channels;
+  state.peaks = user.peaks;
+  state.key = USER_KEY;
+  $("play").textContent = "▶ 播放";
+  hideOverlay();
+  draw();
+}
+
+function onWorkerMessage(data, name) {
+  if (data.type === "progress") {
+    showOverlay(data.text || "正在扒谱…", data.pct + "%");
+    return;
+  }
+  if (data.type === "error") {
+    showOverlay("扒谱出错：" + data.message, "");
+    $("import").disabled = false;
+    return;
+  }
+
+  const channels = data.channels;
+  channels.name = name;
+  channels.bpm = data.bpm;
+  if (state.user && state.user.url) URL.revokeObjectURL(state.user.url);
+  state.user = {
+    channels,
+    peaks: measurePeaks(channels),
+    url: URL.createObjectURL(wavBlob(data.mix, SR)),
+    name,
+  };
+
+  let option = [...$("song").children].find((o) => o.value === USER_KEY);
+  if (!option) {
+    option = document.createElement("option");
+    option.value = USER_KEY;
+    $("song").appendChild(option);
+  }
+  option.textContent = `${name}（${data.stats}）`;
+  $("song").value = USER_KEY;
+  $("import").disabled = false;
+  activateUser();
+}
+
+async function importAudio(file) {
+  audio.pause();
+  $("import").disabled = true;
+  showOverlay("正在解码音频…", file.name);
+
+  let buffer;
+  try {
+    const bytes = await file.arrayBuffer();
+    // 借一个空 OfflineAudioContext 解码，不占用播放用的那个
+    const decoder = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)
+      (1, 1, 44100);
+    buffer = await decoder.decodeAudioData(bytes);
+  } catch (error) {
+    showOverlay("这个文件解不开（浏览器支持 mp3 / wav / m4a / ogg / flac）：" + error.message, "");
+    $("import").disabled = false;
+    return;
+  }
+
+  let mono;
+  if (buffer.numberOfChannels === 1) {
+    mono = buffer.getChannelData(0).slice();
+  } else {
+    const left = buffer.getChannelData(0), right = buffer.getChannelData(1);
+    mono = new Float32Array(left.length);
+    for (let i = 0; i < left.length; i++) mono[i] = (left[i] + right[i]) / 2;
+  }
+
+  if (worker) worker.terminate();
+  worker = new Worker("transcribe-worker.js");
+  worker.onmessage = (event) => onWorkerMessage(event.data, file.name);
+  worker.onerror = (event) => {
+    showOverlay("扒谱出错：" + event.message, "");
+    $("import").disabled = false;
+  };
+  worker.postMessage({ samples: mono, sampleRate: buffer.sampleRate, name: file.name },
+                     [mono.buffer]);
+}
+
+$("import").onclick = () => $("file").click();
+$("file").onchange = (event) => {
+  const file = event.target.files[0];
+  event.target.value = "";                           // 同一个文件也能再导一次
+  if (file) importAudio(file);
+};
 
 // ---------------------------------------------------------------- 播放
 function setupAudioGraph() {
@@ -412,7 +564,10 @@ function buildUI() {
     option.textContent = `${item.name}　${Math.round(item.seconds)}s`;
     select.appendChild(option);
   }
-  select.onchange = () => loadSong(select.value);
+  select.onchange = () => {
+    if (select.value === USER_KEY) activateUser();
+    else loadSong(select.value);
+  };
 
   const zooms = $("zooms");
   for (const ms of WINDOWS) {
@@ -440,9 +595,7 @@ audio.addEventListener("ended", () => { $("play").textContent = "▶ 播放"; })
 window.addEventListener("resize", resize);
 
 window.addEventListener("error", (event) => {
-  const box = $("overlay");
-  box.classList.add("show");
-  box.textContent = "出错了：" + event.message;
+  showOverlay("出错了：" + event.message, "");
 });
 
 (async function main() {

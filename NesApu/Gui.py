@@ -421,22 +421,23 @@ class ApuViewer:
         self.canvas.create_text(6, bottom + 1, text=f"{DB_FLOOR:.0f} dB", anchor="nw",
                                 fill="#555555", font=SMALL_FONT, tags="dyn")
 
-        # 每个像素列取最大 dB，避免峰值被抽掉
-        columns = max(width, 8)
+        # 横轴是离散的频率点，点与点之间没有“趋势”可连，所以画柱子而不是折线
+        pitch = 5                                     # 一根柱子连同间隙占 5px
+        bar_width = max(1, pitch - 1)
+        columns = max(32, width // pitch)
         bins = len(decibels)
         starts = (np.arange(columns) * bins) // columns
-        values = np.maximum.reduceat(decibels, starts)
-        xs = np.arange(columns) + 0.5
-        ys = bottom - np.clip((values - DB_FLOOR) / (-DB_FLOOR), 0, 1) * rows
-
-        polygon = np.empty(columns * 4)
-        polygon[0::4] = xs
-        polygon[1::4] = ys
-        polygon[2::4] = xs[::-1]
-        polygon[3::4] = bottom
-        self.canvas.create_polygon(*polygon.tolist(), fill="#12383c", outline="", tags="dyn")
-        self.canvas.create_line(*np.column_stack((xs, ys)).ravel().tolist(),
-                                fill="#9cdcfe", width=1, tags="dyn")
+        values = np.maximum.reduceat(decibels, starts)  # 每列取最大，峰值不会被抽掉
+        levels = np.clip((values - DB_FLOOR) / (-DB_FLOOR), 0.0, 1.0)
+        peak_column = int(np.argmax(values))
+        for column in range(columns):
+            height = levels[column] * rows
+            if height < 1:
+                continue
+            left = column * pitch + (pitch - bar_width) / 2
+            self.canvas.create_rectangle(left, bottom - height, left + bar_width, bottom,
+                                         fill="#ffd866" if column == peak_column else "#3f8f99",
+                                         outline="", tags="dyn")
 
         # 主频：60Hz 以上找最大峰，人耳听感更接近
         low_bin = int(60 / (SAMPLE_RATE / 2) * (bins - 1))
