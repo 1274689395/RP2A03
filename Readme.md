@@ -285,6 +285,29 @@ python -m NesApu gui Scores/LifeFlow.json      # 界面里看波形
 - 噪声只做 15bit 长模式，没做 93 步短模式
 - DMC 的 delta 累加器简化成 0~127 直接加减
 
+## 经典红白机 BGM（复刻素材）
+
+`Scores` 里放了 5 首经典红白机风格曲目，每首都是一份乐谱文档 + 一份波形文档：
+
+| 文件 | 内容 | 还原度 |
+|---|---|---|
+| `MarioOverworld.json` / `.wav` | 超级马里奥 · 地上 BGM | 按公开简谱逐音录入 |
+| `MarioUnderground.json` / `.wav` | 超级马里奥 · 地下 BGM | 按公开简谱逐音录入 |
+| `DoubleDragonStyle.json` / `.wav` | 双截龙风格 | 风格复刻练习（未找到可靠简谱） |
+| `NinjaGaidenStyle.json` / `.wav` | 忍者龙剑传风格 | 风格复刻练习（未找到可靠简谱） |
+| `CodeNameViperStyle.json` / `.wav` | 人间兵器风格 | 风格复刻练习（未找到可靠简谱） |
+
+- `.json` 是乐谱：五条轨道 + `[(音高, 拍数), ...]`，可以直接改音、改节奏
+- `.wav` 是波形：16bit 单声道 44.1kHz，就是这首曲子的波形数据
+- 全部由 [Tools/ClassicScores.py](Tools/ClassicScores.py) 生成，改完重跑即可
+- 在线试听：<https://37rc3bi3gys9l1249af.traesite.cn/classics.html>
+
+拿它们做回归验证的结果：WAV 与重新渲染逐样本一致（最大差 0），说明渲染是确定性的；
+把生成的 WAV 再喂给扒谱器，贝斯音级还原 0.80~0.98。旋律重提取在“密集伴奏 + 短促旋律”的编曲上会打折（0.4~0.9），
+这是算法已知的薄弱环节——真实歌曲的转换质量以 `LifeFlow` 那组指标为准（贝斯 94% / 起音 86%）。
+
+音乐版权属于原作者，这些复刻仅供学习交流与软件功能验证。
+
 ## 下一步可以做
 
 - 加 NSF 文件解析，直接播放真实游戏音乐数据
