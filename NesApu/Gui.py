@@ -1,17 +1,19 @@
 """
-波形查看器：左边是五条通道（两方波、三角波、噪声、采样）加上混音的六条轨道波形，
-右边是播放进度条和实时音高。
+波形查看器：看的是“此刻正在响的声音”，不是整首曲子的缩略图。
 
-用 Tkinter 画图（Python 自带，不用装任何东西），
-播放声音交给系统自带的播放器（Windows winsound、macOS afplay、Linux aplay/paplay/ffplay）。
+    前 5 条轨道   横轴是一小段时间（默认 10 毫秒，可切 2/5/10/20/50 毫秒），
+                 纵轴是振幅，画的是真实采样点，所以方波是方的、三角波是斜的。
+    第 6 条       所有通道叠加后、当前时刻的频谱：横轴频率（0–22.05kHz 线性），纵轴振幅（dB）。
 
-    viewer = ApuViewer(tk.Tk(), channels)   # channels 来自 Song.render_channels
+播放进度条单独占一行，不跟波形挤在一起；点击或拖动它就能定位。
+窗口右侧显示此刻的声音对应的音名和频率。
 
-为了让界面永远不卡，波形包络和电平数据在 load 的时候一次算好，
-之后不管怎么拖窗口、换歌，都只是把几千个数字搬上画布，不再碰几百万采样点。
+    viewer = ApuViewer(tk.Tk(), prepare(channels))
+
+为了让界面不卡：采样数据在后台线程里一次性转成 int16（体积减半、读出来就能画），
+播放时每 40 毫秒只取当前位置前后几千个采样点，画布上只重画动态图层，静态的网格不碰。
 """
 
-import math
 import os
 import shutil
 import subprocess
@@ -25,85 +27,40 @@ import numpy as np
 from .Channels import SAMPLE_RATE
 from .Mixer import write_wav
 from .Pitch import detect_pitch, freq_to_note
-from .Theme import BACKGROUND, CURSOR, DIM, GRID, LANES, PANEL, TEXT
+from .Theme import BACKGROUND, CURSOR, DIM, GRID, LANES, PANEL
 
 UI_FONT = ("Helvetica", 9)
 SMALL_FONT = ("Helvetica", 8)
-NUMBER_FONT = ("Courier", 10)
-NOTE_FONT = ("Helvetica", 20, "bold")
+NUMBER_FONT = ("Courier", 9)
+NOTE_FONT = ("Helvetica", 15, "bold")
 
-LED_HEIGHT = 12      # 每条轨道底部电平条的高度
-LED_COUNT = 26       # 电平条分成多少格
-ENVELOPE_COLUMNS = 8192    # 每条轨道先压成这么多列，窗口缩放时再从这里重采样
-RMS_BLOCK = 512            # 电平表用的分块长度（采样点）
-
-
-def led_color(index):
-    """电平条的颜色：正常是绿色，接近满格转黄，最后几格红色"""
-    if index >= LED_COUNT - 3:
-        return "#ff5f56"
-    if index >= LED_COUNT - 8:
-        return "#ffd866"
-    return "#4ec9b0"
-
-
-# ---------- 数据预处理 ----------
-def envelope(buf, columns=ENVELOPE_COLUMNS):
-    """把波形压成 columns 列的 (最小值, 最大值)，一次算完，画图时直接取"""
-    buf = np.asarray(buf, dtype=np.float32)
-    if len(buf) < columns:                       # 太短的曲子就按采样点直接画
-        return buf, buf
-    return np.minimum.reduceat(buf, (np.arange(columns) * len(buf)) // columns), \
-        np.maximum.reduceat(buf, (np.arange(columns) * len(buf)) // columns)
-
-
-def block_rms(buf, block=RMS_BLOCK):
-    """分块算均方根，电平表按播放头去查表，不用再扫原始采样"""
-    buf = np.asarray(buf, dtype=np.float32)
-    count = max(len(buf) // block, 1)
-    squares = np.asarray(buf[:count * block], dtype=np.float64) ** 2
-    return np.sqrt(squares.reshape(count, block).mean(axis=1))
-
-
-def loudness_reference(rms):
-    """取整条轨道响度的 90% 分位当满格参考，这样安静段落电平条会明显变短"""
-    return float(np.percentile(rms, 90)) or 1.0
-
-
-def resample_envelope(low, high, width):
-    """把 8192 列的包络合并到 width 列，每列取这期间的最小值和最大值"""
-    starts = (np.arange(width) * len(low)) // width
-    return np.minimum.reduceat(low, starts), np.maximum.reduceat(high, starts)
-
-
-def analyse(channels):
-    """把六条轨道压成画图用的包络和电平表数据（在后台线程里做，界面线程只负责显示）"""
-    envelopes, levels, peaks = {}, {}, {}
-    for name, _label, _color in LANES:
-        buf = channels[name]
-        envelopes[name] = envelope(buf)
-        levels[name] = block_rms(buf)
-        peaks[name] = loudness_reference(levels[name])
-    return envelopes, levels, peaks
-
-
-def prepare(channels):
-    """渲染结果 -> 界面需要的数据：混音波形 + 各轨道的包络/电平/峰值"""
-    view = {"mix": np.asarray(channels["mix"], dtype=np.float32)}
-    view["envelopes"], view["rms"], view["peaks"] = analyse(channels)
-    return view
-
-
-def ruler_step(duration, width):
-    """时间刻度隔多远标一个数字，保证相邻标签至少隔开 72 像素"""
-    for step in (0.5, 1, 2, 5, 10, 15, 30, 60):
-        if step / duration * width >= 72:
-            return step
-    return 120
+WINDOW_CHOICES = (2, 5, 10, 20, 50)   # 可选的时间窗，单位毫秒
+DEFAULT_WINDOW_MS = 10
+SPECTRUM_SIZE = 2048                  # 频谱的 FFT 点数（46 毫秒）
+DB_FLOOR = -78.0                      # 频谱纵轴下限，dB
+LANE_TOP_PAD = 26                     # 画布顶部留给“视窗”提示文字
 
 
 def format_time(seconds):
     return f"{int(seconds) // 60}:{int(seconds) % 60:02d}.{int(seconds * 10) % 10}"
+
+
+def prepare(channels):
+    """渲染结果 -> 界面数据：混音保留原始采样（播放要用），五条通道转成 int16 备用
+
+    通道数据按各自峰值归一化后压成 int16：体积只有原来一半，
+    画的时候再乘回去，视觉上和原采样没有区别。
+    """
+    tracks = {}
+    for name, _label, _color in LANES:
+        if name == "mix":
+            continue
+        buf = np.asarray(channels[name], dtype=np.float32)
+        peak = float(np.abs(buf).max()) or 1.0
+        tracks[name] = (np.round(buf / peak * 32000.0).astype(np.int16), peak)
+
+    mix = np.asarray(channels["mix"], dtype=np.float32)
+    return {"mix": mix, "tracks": tracks, "duration": len(mix) / SAMPLE_RATE}
 
 
 # ---------- 系统播放器 ----------
@@ -142,57 +99,44 @@ class Player:
 
 # ---------- 主窗口 ----------
 class ApuViewer:
-    def __init__(self, parent, channels):
+    def __init__(self, parent, view):
         self.root = parent
-        self.is_window = isinstance(parent, tk.Tk)   # 直接当窗口用，还是塞进别人的界面里
+        self.is_window = isinstance(parent, tk.Tk)
 
-        self.position = 0.0          # 播放头位置（秒）
-        self.play_from = 0.0         # 本次播放从哪一秒开始
-        self.play_clock = 0.0        # 本次播放开始的墙钟时间
+        self.position = 0.0
+        self.play_from = 0.0
+        self.play_clock = 0.0
         self.playing = False
         self.player = None
 
-        self.playhead = None         # 画布上那条黄色竖线
-        self.progress_fill = None
-        self.progress_head = None
-        self.led_items = {}          # 每条轨道的电平格
-        self.led_lit = {}            # 每条轨道当前亮了几格
-        self.led_level = {}          # 平滑后的音量，用来做跳动的感觉
-        self.last_reading = ("--", 0.0, 0.0)     # 音名、频率、音分
+        self.window_ms = DEFAULT_WINDOW_MS
+        self.mix = np.zeros(0, dtype=np.float32)
+        self.tracks = {}
+        self.duration = 1.0
+
+        self.zoom_buttons = {}
+        self.spectrum_peak = None      # 频谱上标出主频的文字
+        self.last_reading = ("--", 0.0)
         self.last_reading_time = 0.0
         self.resize_job = None
         self.frame = 0
 
-        self.mix = np.zeros(0, dtype=np.float32)
-        self.envelopes = {}
-        self.rms = {}
-        self.peaks = {}
-        self.waveform = {}           # 当前画布宽度用的包络
-        self.duration = 1.0
-
         self.build_widgets()
-        self.load(channels)
-        self.root.after(60, self.redraw)
+        self.load(view)
+        self.root.after(50, self.redraw_static)
         self.tick()
 
     # ----- 界面布局 -----
     def build_widgets(self):
-        if self.is_window:                       # 只有自己当窗口时才管标题和尺寸
+        if self.is_window:
             self.root.title("RP2A03 波形查看器")
             self.root.geometry("1180x700")
-            self.root.minsize(880, 520)
+            self.root.minsize(900, 540)
         self.root.configure(bg=BACKGROUND)
+
         self.build_toolbar()
-
-        main = tk.Frame(self.root, bg=BACKGROUND)
-        main.pack(fill=tk.BOTH, expand=True)
-
-        self.canvas = tk.Canvas(main, bg=BACKGROUND, highlightthickness=0, cursor="hand2")
-        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self.canvas.bind("<Configure>", self.on_resize)
-        self.canvas.bind("<Button-1>", self.on_canvas_click)
-
-        self.build_side_panel(main)
+        self.build_progress()
+        self.build_canvas()
 
         top = self.root if self.is_window else self.root.winfo_toplevel()
         top.bind("<space>", lambda e: self.toggle())
@@ -200,221 +144,284 @@ class ApuViewer:
         top.bind("<Right>", lambda e: self.seek(self.position + 5))
         top.bind("<Home>", lambda e: self.seek(0))
 
-    def load(self, data):
-        """换一首曲子：停掉播放、换数据、重画。data 可以是 render_channels 的结果，也可以是 prepare 过的"""
-        self.stop()
-        self.mix = np.asarray(data["mix"], dtype=np.float32)
-        self.duration = max(len(self.mix) / SAMPLE_RATE, 0.001)
-        self.last_reading = ("--", 0.0, 0.0)
-
-        if "envelopes" in data:                 # 后台线程已经算好了
-            self.envelopes = data["envelopes"]
-            self.rms = data["rms"]
-            self.peaks = data["peaks"]
-        else:
-            self.envelopes, self.rms, self.peaks = analyse(data)
-        self.waveform = {}
-        self.led_lit = {}
-        self.led_level = {}
-        self.redraw()
-
     def build_toolbar(self):
         bar = tk.Frame(self.root, bg=PANEL, padx=10, pady=6)
         bar.pack(side=tk.TOP, fill=tk.X)
+
         self.play_button = self.make_button(bar, "▶  播放", self.toggle)
         self.play_button.pack(side=tk.LEFT)
         self.make_button(bar, "■  停止", self.stop).pack(side=tk.LEFT, padx=6)
-        tk.Label(bar, text="RP2A03 五通道仿真   |   空格 播放/暂停 · ←→ 快进快退 · 点击波形定位",
-                 bg=PANEL, fg=DIM, font=SMALL_FONT).pack(side=tk.LEFT, padx=12)
+
+        # 音高读数放在右边，跟波形互不打扰
+        self.freq_label = tk.Label(bar, text="", bg=PANEL, fg=DIM, font=NUMBER_FONT)
+        self.freq_label.pack(side=tk.RIGHT, padx=(8, 0))
+        self.note_label = tk.Label(bar, text="--", bg=PANEL, fg=CURSOR, font=NOTE_FONT)
+        self.note_label.pack(side=tk.RIGHT)
+
+        tk.Frame(bar, bg=GRID, width=1, height=18).pack(side=tk.LEFT, padx=10)
+        tk.Label(bar, text="时间窗", bg=PANEL, fg=DIM, font=SMALL_FONT).pack(side=tk.LEFT, padx=(0, 6))
+        for ms in WINDOW_CHOICES:
+            button = tk.Button(bar, text=f"{ms}ms", width=4, relief=tk.FLAT, font=SMALL_FONT,
+                               command=lambda value=ms: self.set_window(value),
+                               bg="#2b2b2b", fg="#9a9a9a", activebackground="#3a3a3a",
+                               activeforeground="#fff", borderwidth=0)
+            button.pack(side=tk.LEFT, padx=1)
+            self.zoom_buttons[ms] = button
+        self.paint_zoom_buttons()
+
+    def build_progress(self):
+        """进度条单独一行，横贯整个窗口"""
+        row = tk.Frame(self.root, bg=BACKGROUND, padx=10, pady=4)
+        row.pack(side=tk.TOP, fill=tk.X)
+        self.pbar = tk.Canvas(row, bg=BACKGROUND, highlightthickness=0, height=34, cursor="hand2")
+        self.pbar.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.pbar.bind("<Configure>", lambda e: self.draw_progress_track())
+        self.pbar.bind("<Button-1>", self.on_pbar_press)
+        self.pbar.bind("<B1-Motion>", self.on_pbar_press)
+        self.time_label = tk.Label(row, text="0:00.0 / 0:00.0", bg=BACKGROUND, fg=DIM, font=NUMBER_FONT)
+        self.time_label.pack(side=tk.RIGHT, padx=(10, 0))
+
+    def build_canvas(self):
+        self.canvas = tk.Canvas(self.root, bg=BACKGROUND, highlightthickness=0)
+        self.canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=(0, 8))
+        self.canvas.bind("<Configure>", self.on_resize)
+
+        self.progress_fill = None
+        self.progress_head = None
+        self.canvas_items = {}
 
     @staticmethod
     def make_button(parent, text, command):
-        return tk.Button(parent, text=text, width=10, command=command,
+        return tk.Button(parent, text=text, width=9, command=command,
                          bg="#3a3a3a", fg="white", relief=tk.FLAT,
                          activebackground="#4a4a4a", activeforeground="white", font=UI_FONT)
 
-    def build_side_panel(self, parent):
-        side = tk.Frame(parent, bg=PANEL, width=168, padx=12, pady=8)
-        side.pack(side=tk.RIGHT, fill=tk.Y)
-        side.pack_propagate(False)
+    def paint_zoom_buttons(self):
+        for ms, button in self.zoom_buttons.items():
+            active = (ms == self.window_ms)
+            button.config(bg="#4ec9b0" if active else "#2b2b2b",
+                          fg="#101010" if active else "#9a9a9a")
 
-        # 音高区从底部往上排，窗口再矮也不会被裁掉
-        self.cents = tk.Canvas(side, bg=PANEL, highlightthickness=0, height=16)
-        self.cents.pack(side=tk.BOTTOM, fill=tk.X)
-        self.freq_label = tk.Label(side, text="0.0 Hz", bg=PANEL, fg=TEXT, font=NUMBER_FONT)
-        self.freq_label.pack(side=tk.BOTTOM)
-        self.note_label = tk.Label(side, text="--", bg=PANEL, fg=CURSOR, font=NOTE_FONT)
-        self.note_label.pack(side=tk.BOTTOM)
-        tk.Label(side, text="音高", bg=PANEL, fg=DIM, font=SMALL_FONT).pack(side=tk.BOTTOM, anchor="w")
-        tk.Frame(side, bg=GRID, height=1).pack(side=tk.BOTTOM, fill=tk.X, pady=8)
+    def set_window(self, ms):
+        self.window_ms = ms
+        self.paint_zoom_buttons()
+        self.redraw_static()
 
-        tk.Label(side, text="播放进度", bg=PANEL, fg=DIM, font=SMALL_FONT).pack(side=tk.TOP, anchor="w")
-        self.pbar = tk.Canvas(side, bg="#141414", highlightthickness=0, width=40, height=160)
-        self.pbar.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=6)
-        self.pbar.bind("<Configure>", lambda e: self.draw_progress_bar())
-        self.pbar.bind("<Button-1>", self.on_pbar_click)
-        self.time_label = tk.Label(side, text="0:00.0 / 0:00.0", bg=PANEL, fg=TEXT, font=NUMBER_FONT)
-        self.time_label.pack(side=tk.TOP)
+    # ----- 数据 -----
+    def load(self, view):
+        self.stop()
+        self.mix = np.asarray(view["mix"], dtype=np.float32)
+        self.duration = max(len(self.mix) / SAMPLE_RATE, 0.001)
+        if "tracks" in view:
+            self.tracks = view["tracks"]
+        else:                                    # 直接给了 render_channels 的结果
+            self.tracks = prepare(view)["tracks"]
+        self.position = 0.0
+        self.last_reading = ("--", 0.0)
+        self.redraw_static()
 
-    # ----- 波形绘制 -----
+    # ----- 静态图层：网格、通道名、刻度 -----
     def on_resize(self, _event=None):
         if self.resize_job:
             self.root.after_cancel(self.resize_job)
-        self.resize_job = self.root.after(100, self.redraw)   # 拖动窗口时等一等再重画
+        self.resize_job = self.root.after(80, self.redraw_static)
 
-    def redraw(self):
+    def geometry(self):
+        width = self.canvas.winfo_width()
+        height = self.canvas.winfo_height()
+        spectrum_ratio = 1.7
+        unit = (height - LANE_TOP_PAD) / (len(self.tracks) + spectrum_ratio)
+        return width, height, unit, unit * spectrum_ratio
+
+    def redraw_static(self):
         self.resize_job = None
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
-        if width < 80 or height < 80:
+        if width < 120 or height < 160:
             return
         self.canvas.delete("all")
-        self.led_lit = {}
-        self.lane_top = 24
-        self.lane_height = (height - self.lane_top - 2) / len(LANES)
-        for name, _label, _color in LANES:               # 先把包络重采样到画布宽度
-            self.waveform[name] = resample_envelope(*self.envelopes[name], width)
-        self.draw_lane_backgrounds(width, height)
-        self.draw_time_ruler(width, height)
-        self.draw_waveforms(width)
-        self.playhead = self.canvas.create_line(0, 0, 0, height, fill=CURSOR, width=1)
-        self.draw_playhead()
+        _w, _h, unit, spectrum_height = self.geometry()
 
-    def draw_lane_backgrounds(self, width, height):
-        for i in range(len(LANES)):
-            top = self.lane_top + i * self.lane_height
-            color = "#202020" if i % 2 else BACKGROUND
-            self.canvas.create_rectangle(0, top, width, top + self.lane_height,
-                                         fill=color, outline=GRID)
+        top = LANE_TOP_PAD
+        for index, (name, label, color) in enumerate(self.lane_defs()):
+            self.canvas.create_rectangle(0, top, width, top + unit,
+                                         fill="#202020" if index % 2 else BACKGROUND,
+                                         outline="", tags="static")
+            self.canvas.create_line(0, top + unit / 2, width, top + unit / 2,
+                                    fill="#333333", tags="static")
+            self.canvas.create_rectangle(4, top + 3, 72, top + 19, fill="#202020" if index % 2 else BACKGROUND,
+                                         outline="", tags="static")
+            self.canvas.create_text(8, top + 5, text=label, anchor="nw", fill=color,
+                                    font=NUMBER_FONT, tags="static")
+            peak = self.tracks[name][1]
+            self.canvas.create_rectangle(width - 52, top + 3, width - 2, top + 19,
+                                         fill="#202020" if index % 2 else BACKGROUND,
+                                         outline="", tags="static")
+            self.canvas.create_text(width - 6, top + 5, text=f"±{peak:.2f}", anchor="ne",
+                                    fill="#5a5a5a", font=SMALL_FONT, tags="static")
+            for quarter in (1, 2, 3):                # 把视窗分成四格，方便估时间
+                x = width * quarter / 4
+                self.canvas.create_line(x, top, x, top + unit, fill="#262626", tags="static")
+            top += unit
 
-    def draw_time_ruler(self, width, height):
-        step = ruler_step(self.duration, width)
-        t = 0.0
-        while t <= self.duration:
-            x = t / self.duration * width
-            self.canvas.create_line(x, 0, x, height, fill=GRID)
-            self.canvas.create_text(x + 4, 3, text=format_time(t), anchor="nw",
-                                    fill=DIM, font=SMALL_FONT)
-            t += step
+        # 频谱区
+        spectrum_top = top
+        self.canvas.create_rectangle(0, spectrum_top, width, height, fill="#1e1e1e",
+                                     outline="", tags="static")
+        self.canvas.create_text(8, spectrum_top + 7, text="MIX 频谱（当前时刻叠加）",
+                                anchor="nw", fill="#9cdcfe", font=NUMBER_FONT, tags="static")
+        self.canvas.create_text(width - 6, height - 6, text="0 – 22.05 kHz 线性", anchor="se",
+                                fill="#555555", font=SMALL_FONT, tags="static")
 
-    def draw_waveforms(self, width):
-        self.led_items = {}
-        for i, (name, label, color) in enumerate(LANES):
-            top = self.lane_top + i * self.lane_height
-            wave_height = self.lane_height - LED_HEIGHT          # 底部留给电平条
-            middle = top + wave_height / 2
-            low, high = self.envelope_scaled(name)
-            gain = wave_height / 2 - 5
+        self.draw_progress_track()
+        self.update_progress()
+        self.update_dynamic(force=True)
 
-            self.canvas.create_line(0, middle, width, middle, fill="#333333")   # 零线
-            x = np.arange(width)
-            points = np.empty(width * 4)
-            points[0::4] = x
+    def lane_defs(self):
+        return [(name, label, color) for name, label, color in LANES if name != "mix"]
+
+    # ----- 动态图层：波形 + 频谱 -----
+    def window_samples(self):
+        return max(int(self.window_ms / 1000 * SAMPLE_RATE), 32)
+
+    def update_dynamic(self, force=False):
+        width = self.canvas.winfo_width()
+        if width < 120:
+            return
+        self.canvas.delete("dyn")
+        _w, _h, unit, spectrum_height = self.geometry()
+        count = self.window_samples()
+        center = int(self.position * SAMPLE_RATE)
+        first = max(0, center - count // 2)                  # 视窗起点，按歌曲边界夹取
+        first = min(first, max(len(self.mix) - count, 0))
+
+        top = LANE_TOP_PAD
+        for name, _label, color in self.lane_defs():
+            data, _peak = self.tracks[name]
+            self.draw_wave(data, first, count, top, unit, width, color)
+            top += unit
+
+        self.draw_spectrum(center, top, spectrum_height, width)
+
+        # 播放头：当前时刻在视窗里的位置
+        x = (center - first) / count * width
+        self.canvas.create_line(x, LANE_TOP_PAD, x, top, fill=CURSOR, width=1, tags="dyn")
+
+        begin = first / SAMPLE_RATE
+        self.canvas.create_text(width / 2, 12, text=f"视窗 {self.window_ms} ms　"
+                                f"{begin:.3f}s → {begin + count / SAMPLE_RATE:.3f}s",
+                                fill=DIM, font=SMALL_FONT, tags="dyn")
+
+    def draw_wave(self, data, start, count, top, unit, width, color):
+        """画出 start 起的 count 个采样点；点太多时按像素列取最大最小值"""
+        left_pad = 0
+        segment = data[start:start + count]
+        if len(segment) < 2:
+            return
+        values = segment.astype(np.float32) / 32000.0
+        middle = top + unit / 2
+        gain = unit / 2 - 4
+
+        available = width - left_pad
+        if len(values) <= available * 1.6:          # 点够少：直接连采样点，形状最真
+            xs = left_pad + np.arange(len(values)) * (available / max(count - 1, 1))
+            points = np.empty(len(values) * 2)
+            points[0::2] = xs
+            points[1::2] = middle - values * gain
+        else:                                       # 点太多：每列取上下界，画成竖线
+            columns = max(int(available), 8)
+            starts = (np.arange(columns) * len(values)) // columns
+            low = np.minimum.reduceat(values, starts)
+            high = np.maximum.reduceat(values, starts)
+            xs = left_pad + np.arange(columns) * (available / columns)
+            points = np.empty(columns * 4)
+            points[0::4] = xs
             points[1::4] = middle - high * gain
-            points[2::4] = x
+            points[2::4] = xs
             points[3::4] = middle - low * gain
-            self.canvas.create_line(*points.tolist(), fill=color, width=1)
+        self.canvas.create_line(*points.tolist(), fill=color, width=1, tags="dyn")
 
-            self.led_items[name] = self.draw_led_strip(top + wave_height + 2, width)
-
-            # 通道名垫一个底色块，免得被波形糊住
-            box = 9 + 7 * len(label)
-            self.canvas.create_rectangle(8, top + 5, 8 + box, top + 21, fill="#2b2b2b", outline="")
-            self.canvas.create_text(13, top + 13, text=label, anchor="w",
-                                    fill=color, font=NUMBER_FONT)
-
-    def envelope_scaled(self, name):
-        """包络按各轨道自己的峰值缩放成 -1~1"""
-        low, high = self.waveform[name]
-        peak = max(abs(float(low.min())), abs(float(high.max()))) or 1.0
-        return low / peak, high / peak
-
-    def draw_led_strip(self, top, width):
-        """一排 LED 电平格，先全画成暗的，播放时按音量点亮"""
-        items = []
-        left, right = 10, width - 10
-        step = (right - left) / LED_COUNT
-        for i in range(LED_COUNT):
-            x = left + i * step
-            items.append(self.canvas.create_rectangle(x + 1, top, x + step - 2, top + LED_HEIGHT - 4,
-                                                      fill="#262626", outline=""))
-        return items
-
-    def lane_level(self, name):
-        """当前时刻这条轨道有多响，0~1；带一点平滑，看起来像真的电平表在跳"""
-        track = self.rms[name]
-        if not len(track):
-            return 0.0
-        index = int(self.position * SAMPLE_RATE) // RMS_BLOCK
-        target = min(1.0, float(track[min(index, len(track) - 1)]) / self.peaks[name])
-        level = self.led_level.get(name, 0.0)
-        level += (target - level) * 0.45
-        self.led_level[name] = level
-        return level
-
-    def update_leds(self):
-        """按当前音量点亮电平格，格数没变就不重画，省得闪"""
-        for name, items in self.led_items.items():
-            lit = int(self.lane_level(name) * LED_COUNT)
-            if self.led_lit.get(name) == lit:
-                continue
-            self.led_lit[name] = lit
-            for i, item in enumerate(items):
-                self.canvas.itemconfig(item, fill=led_color(i) if i < lit else "#262626")
-
-    def draw_playhead(self):
-        if self.playhead is None:
+    def draw_spectrum(self, center, top, height, width):
+        """当前时刻叠加后的频谱：横轴频率线性，纵轴振幅（dB）"""
+        size = SPECTRUM_SIZE
+        start = max(center - size // 2, 0)
+        segment = self.mix[start:start + size]
+        if len(segment) < 64:
             return
-        x = self.position / self.duration * self.canvas.winfo_width()
-        self.canvas.coords(self.playhead, x, 0, x, self.canvas.winfo_height())
+        if len(segment) < size:                      # 尾部补零，保证频率分辨率一致
+            segment = np.pad(segment, (0, size - len(segment)))
+        window = np.hanning(len(segment))
+        magnitude = np.abs(np.fft.rfft(segment * window)) / (window.sum() / 2 + 1e-9)
+        decibels = 20 * np.log10(magnitude + 1e-6)
 
-    # ----- 右侧：进度条和音高 -----
-    def draw_progress_bar(self):
-        width, height = self.pbar.winfo_width(), self.pbar.winfo_height()
+        inner_top = top + 22
+        bottom = top + height - 20
+        rows = max(int(bottom - inner_top), 10)
+        for freq in (5000, 10000, 15000, 20000):
+            x = freq / (SAMPLE_RATE / 2) * width
+            self.canvas.create_line(x, inner_top, x, bottom, fill="#2c2c2c", tags="dyn")
+            self.canvas.create_text(x + 3, bottom + 1, text=f"{freq // 1000}k", anchor="nw",
+                                    fill="#555555", font=SMALL_FONT, tags="dyn")
+        self.canvas.create_text(6, bottom + 1, text=f"{DB_FLOOR:.0f} dB", anchor="nw",
+                                fill="#555555", font=SMALL_FONT, tags="dyn")
+
+        # 每个像素列取最大 dB，避免峰值被抽掉
+        columns = max(width, 8)
+        bins = len(decibels)
+        starts = (np.arange(columns) * bins) // columns
+        values = np.maximum.reduceat(decibels, starts)
+        xs = np.arange(columns) + 0.5
+        ys = bottom - np.clip((values - DB_FLOOR) / (-DB_FLOOR), 0, 1) * rows
+
+        polygon = np.empty(columns * 4)
+        polygon[0::4] = xs
+        polygon[1::4] = ys
+        polygon[2::4] = xs[::-1]
+        polygon[3::4] = bottom
+        self.canvas.create_polygon(*polygon.tolist(), fill="#12383c", outline="", tags="dyn")
+        self.canvas.create_line(*np.column_stack((xs, ys)).ravel().tolist(),
+                                fill="#9cdcfe", width=1, tags="dyn")
+
+        # 主频：60Hz 以上找最大峰，人耳听感更接近
+        low_bin = int(60 / (SAMPLE_RATE / 2) * (bins - 1))
+        peak_bin = int(np.argmax(decibels[low_bin:]) + low_bin)
+        peak_freq = peak_bin * (SAMPLE_RATE / 2) / (bins - 1)
+        if decibels[peak_bin] > DB_FLOOR + 12:
+            peak_x = peak_freq / (SAMPLE_RATE / 2) * width
+            self.canvas.create_line(peak_x, inner_top, peak_x, bottom, fill="#ffd866",
+                                    dash=(2, 3), tags="dyn")
+            self.canvas.create_text(width - 6, top + 7, text=f"主频 {peak_freq / 1000:.2f} kHz",
+                                    anchor="ne", fill="#ffd866", font=SMALL_FONT, tags="dyn")
+
+    # ----- 进度条 -----
+    def draw_progress_track(self):
+        width = self.pbar.winfo_width()
+        if width < 60:
+            return
         self.pbar.delete("all")
-        for y in range(0, height, 6):                       # 一格一格的刻度
-            self.pbar.create_line(6, y, width - 6, y, fill="#2a2a2a")
-        self.progress_fill = self.pbar.create_rectangle(0, height, width, height,
-                                                        fill="#4ec9b0", outline="")
-        self.progress_head = self.pbar.create_line(0, height, width, height, fill=CURSOR, width=2)
+        middle = 18
+        self.pbar.create_line(0, middle, width, middle, fill="#3a3a3a", width=3)
+        for i in range(5):                       # 五等分刻度
+            x = width * i / 4
+            self.pbar.create_line(x, middle - 4, x, middle + 4, fill="#4a4a4a")
+            seconds = self.duration * i / 4
+            self.pbar.create_text(min(max(x, 12), width - 12), 4, text=format_time(seconds),
+                                  fill="#555555", font=SMALL_FONT)
+        self.progress_fill = self.pbar.create_line(0, middle, 0, middle, fill="#4ec9b0", width=3)
+        self.progress_head = self.pbar.create_oval(-4, middle - 4, 4, middle + 4,
+                                                   fill=CURSOR, outline="")
 
-    def update_progress_bar(self):
-        if self.progress_fill is None:
+    def update_progress(self):
+        if self.progress_head is None:
             return
-        width, height = self.pbar.winfo_width(), self.pbar.winfo_height()
-        y = height - self.position / self.duration * height
-        self.pbar.coords(self.progress_fill, 0, y, width, height)
-        self.pbar.coords(self.progress_head, 0, y, width, y)
+        width = self.pbar.winfo_width()
+        x = self.position / self.duration * width
+        self.pbar.coords(self.progress_fill, 0, 18, x, 18)
+        self.pbar.coords(self.progress_head, x - 4, 14, x + 4, 22)
+        self.time_label.config(text=f"{format_time(self.position)} / {format_time(self.duration)}")
 
-    def current_frequency(self):
-        """依次听旋律通道，哪个通道有声就用哪个"""
-        start = int(self.position * SAMPLE_RATE)
-        return detect_pitch(self.mix, start)
-
-    def update_pitch(self):
-        freq = self.current_frequency()
-        if freq is not None:
-            name, cents = freq_to_note(freq)
-            self.last_reading = (name, freq, cents)
-            self.last_reading_time = time.monotonic()
-        elif time.monotonic() - self.last_reading_time > 0.3:
-            self.last_reading = ("--", 0.0, 0.0)      # 短暂休止时保留上一个读数
-
-        name, freq, cents = self.last_reading
-        self.note_label.config(text=name)
-        self.freq_label.config(text=f"{freq:.1f} Hz")
-        self.draw_cents(cents)
-
-    def draw_cents(self, cents):
-        width = self.cents.winfo_width()
-        if width < 20:
-            return
-        self.cents.delete("all")
-        middle = width / 2
-        self.cents.create_line(middle, 0, middle, 16, fill="#555555")
-        self.cents.create_text(0, 8, text="-50", anchor="w", fill="#666666", font=SMALL_FONT)
-        self.cents.create_text(width, 8, text="+50", anchor="e", fill="#666666", font=SMALL_FONT)
-        x = middle + max(-50, min(50, cents)) / 50 * (middle - 14)
-        self.cents.create_rectangle(x - 2, 2, x + 2, 14, fill=CURSOR, outline="")
+    def on_pbar_press(self, event):
+        width = self.pbar.winfo_width()
+        self.seek(event.x / max(width, 1) * self.duration)
 
     # ----- 播放控制 -----
     def toggle(self):
@@ -424,7 +431,7 @@ class ApuViewer:
             self.play()
 
     def play(self):
-        if self.position >= self.duration - 0.05:      # 播完了就从头再来
+        if self.position >= self.duration - 0.05:
             self.position = 0.0
         self.start_audio(self.position)
         self.play_from = self.position
@@ -442,14 +449,17 @@ class ApuViewer:
         self.playing = False
         self.position = 0.0
         self.play_button.config(text="▶  播放")
+        self.update_progress()
+        self.update_dynamic()
 
     def seek(self, position):
         self.position = max(0.0, min(self.duration, position))
-        if self.playing:                               # 播放中跳转 = 从新位置重新播放
+        if self.playing:
             self.start_audio(self.position)
             self.play_from = self.position
             self.play_clock = time.monotonic()
-        self.draw_playhead()
+        self.update_progress()
+        self.update_dynamic()
 
     def start_audio(self, offset):
         """从 offset 处切一段写成临时 wav 再播放，这样就不用处理播放器的定位问题"""
@@ -464,31 +474,44 @@ class ApuViewer:
             self.player.stop()
             self.player = None
 
-    def on_canvas_click(self, event):
-        self.seek(event.x / self.canvas.winfo_width() * self.duration)
+    # ----- 音高读数 -----
+    def update_pitch(self):
+        freq = detect_pitch(self.mix, int(self.position * SAMPLE_RATE))
+        if freq:
+            name, cents = freq_to_note(freq)
+            self.last_reading = (name, freq, cents)
+            self.last_reading_time = time.monotonic()
+        elif time.monotonic() - self.last_reading_time > 0.3:
+            self.last_reading = ("--", 0.0, 0.0)
+        name, freq, cents = self.last_reading
+        self.note_label.config(text=name)
+        self.freq_label.config(text=f"{freq:.1f} Hz  {cents:+.0f}¢" if freq else "")
 
-    def on_pbar_click(self, event):
-        self.seek((1 - event.y / self.pbar.winfo_height()) * self.duration)
-
-    # ----- 主循环：每 33ms 刷新一次 -----
+    # ----- 主循环：每 40ms 刷新一次 -----
     def tick(self):
+        moved = False
         if self.playing:
             self.position = self.play_from + (time.monotonic() - self.play_clock)
             if self.position >= self.duration:
                 self.stop()
+                self.update_dynamic(force=True)
+                self.update_progress()
+                self.root.after(40, self.tick)
                 return
-        self.draw_playhead()
-        self.update_leds()
-        self.update_progress_bar()
-        self.time_label.config(text=f"{format_time(self.position)} / {format_time(self.duration)}")
+            moved = True
+
+        if moved:
+            self.update_dynamic()
+            self.update_progress()
+
         self.frame += 1
-        if self.frame % 3 == 0:                        # 音高不用每帧都算
+        if self.frame % 3 == 0:
             self.update_pitch()
-        self.root.after(33, self.tick)
+        self.root.after(40, self.tick)
 
 
-def run_viewer(channels):
+def run_viewer(view):
     """打开窗口。需要图形界面，命令行用法见 __main__.py"""
     root = tk.Tk()
-    ApuViewer(root, channels)
+    ApuViewer(root, view)
     root.mainloop()
